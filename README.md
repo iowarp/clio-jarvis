@@ -107,7 +107,7 @@ more than the generic checks, `selftest.py`. `contract.yaml` follows
 | `resources` | PSI/J process count, processes per node, duration and queue, as parameter references. |
 | `sizing` | How the case maps to ranks and nodes: the mesh, the decomposition (`pencil2d`, `block3d`, `data-parallel` or `none`), the rules for choosing `nprocs`, processes per node (`param`, `default: physical_cores` and `cores`, the parameter with the target partition's physical cores per node), the node count (`ceil_div: [nprocs, ppn]`) and an optional cost rule. Arithmetic (`div`, `mul`, `add`, `ceil_div`) takes two operands, each a number, a parameter name or more arithmetic, so a frame count with the first frame is `{add: [{div: [nsteps, nstout]}, 1]}`. |
 | `outputs` | One entry per output: path, format, role and, for snapshots, reader, expected steps and display. Snapshots become view descriptors; `statistics`, `restart` and `result` outputs are reported as artifacts when the run has written them. |
-| `progress` | Stdout patterns for steps, completion and readiness. `announces: before-write` means the step line comes before that step is readable. `output` names the snapshots output whose frames the steps are. Without it the steps are the program's own (timesteps, iterations), and each snapshots output gives `every`, its steps per frame, and optionally `first`, the step of its first frame (default 0; Xcompact3d's is `ioutput`), with frames at `first` and each `every` steps after it. |
+| `progress` | Stdout patterns for steps, completion and readiness. `announces: before-write` means the step line comes before that step is readable. `output` names the snapshots output whose frames the steps are. Without it the steps are the program's own (timesteps, iterations), and each snapshots output gives `every`, its steps per frame, and optionally `first`, the step of its first frame (default 0; Xcompact3d's is `ioutput`), with frames at `first` and each `every` steps after it. A snapshots output with `follow: {signal: mtime}` (a time series a viewer rereads whole, such as a CSV of a value per reported timestep) has no frame count: it takes no `every` or `expected_steps`, and `output` can't name it. |
 | `service` | Services only: ports, health check, protection, stop signal and stop record, the jarvis-cd service runtime it reports (`runtime`: record, lifecycle, endpoint), maximum lifetime, and `data_flow`: which way data moves between the service and the pipeline's other steps (`in`: the steps with outputs feed it, as a solver feeds pvserver; `out`: it feeds them), whatever order JARVIS starts them in. |
 | `provenance` | The input files relay hashes into the job's record, and the upstream code. |
 | `selftest` | Parameters and time limit for the self-test, and an optional extra check script. |
@@ -150,7 +150,8 @@ to JSON schemas, and the entry is reported only when every one matches.
 While the run goes, each progress event carries metadata `clio`
 (`clio.step.v1`) with `step` and `expected_steps`, plus `visible_steps` and the
 view descriptor when the steps are an output's frames. Each snapshots artifact
-grows on every step line with its own `visible_steps`. When the run ends, the
+grows on every step line with its own `visible_steps`, except one followed by
+mtime, which carries only `step` and is available once its file exists. When the run ends, the
 last event has `growing: false`. Services
 send one `ready` event (`clio.service-ready.v1`) with the port they chose.
 

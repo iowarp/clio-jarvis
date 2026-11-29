@@ -29,7 +29,7 @@ from jarvis_cd.artifacts.schema import (
 from jarvis_cd.progress import LineBuffer, ProgressObservation, ProgressState
 
 from .files import fresh_size
-from .spec import VIEW_ROLE, Contract, evaluate, is_view, load_contract
+from .spec import VIEW_ROLE, Contract, evaluate, is_reread, is_view, load_contract
 
 STEP_SCHEMA = "clio.step.v1"
 SERVICE_READY_SCHEMA = "clio.service-ready.v1"
@@ -321,7 +321,8 @@ class ContractArtifactAdapter:
 
     Snapshots outputs carry their view descriptor and grow with each step
     line: the steps are their frames, or with every, they hold one frame at
-    step first (default 0) and one each every steps after it. Statistics, restart and result
+    step first (default 0) and one each every steps after it. One followed by
+    mtime is read whole and has no frame count. Statistics, restart and result
     outputs are reported once, when the run ends, if the run wrote them.
     """
 
@@ -337,6 +338,7 @@ class ContractArtifactAdapter:
                 evaluate(output.get("first"), self.shared.config) or 0,
             )
             for output in self.views
+            if not is_reread(output)
         }
         self.ids = {output["name"]: new_artifact_id() for output in self.outputs}
         self.state: dict[str, ArtifactState] = {}
@@ -393,12 +395,18 @@ class ContractArtifactAdapter:
             visible = self.shared.visible(event.step)
             for output in self.views:
                 # With every, frames are written at step first and each every steps after it.
-                every, first = self.frames[output["name"]]
-                if every is None:
-                    frames = visible
+                # An output followed by mtime is read whole: no frames, available once it exists.
+                if output["name"] not in self.frames:
+                    frames = None
+                    written = _exists(self._path(output), output["path_kind"])
                 else:
-                    frames = 0 if visible < first else (visible - first) // every + 1
-                state = ArtifactState.AVAILABLE if frames >= 1 else ArtifactState.PRODUCING
+                    every, first = self.frames[output["name"]]
+                    if every is None:
+                        frames = visible
+                    else:
+                        frames = 0 if visible < first else (visible - first) // every + 1
+                    written = frames >= 1
+                state = ArtifactState.AVAILABLE if written else ArtifactState.PRODUCING
                 if self.state.get(output["name"]) is ArtifactState.AVAILABLE:
                     state = ArtifactState.AVAILABLE
                 self.state[output["name"]] = state
@@ -432,6 +440,7 @@ class ContractArtifactAdapter:
             location = record["path"]
         if step is not None:
             record["step"] = step
+        if visible is not None:
             record["visible_steps"] = visible
         if return_code is not None:
             record["return_code"] = return_code

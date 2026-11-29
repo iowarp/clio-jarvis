@@ -68,6 +68,11 @@ def is_view(output: Mapping[str, Any]) -> bool:
     return output.get("role", VIEW_ROLE) == VIEW_ROLE
 
 
+def is_reread(output: Mapping[str, Any]) -> bool:
+    """A view followed by mtime: read whole on each change, with no frames to count."""
+    return (output.get("follow") or {}).get("signal") == "mtime"
+
+
 def _in_case(when: Mapping[str, Any] | None, config: Mapping[str, Any]) -> bool:
     """Whether every parameter ``when`` names matches its schema; an absent one matches.
 
@@ -822,6 +827,16 @@ def _check_semantics(contract: Contract) -> None:
     for output in data["outputs"]:
         if is_view(output):
             view_names.add(output["name"])
+        if is_view(output) and is_reread(output):
+            counted = [key for key in ("every", "expected_steps") if key in output]
+            if data["progress"].get("output") == output["name"]:
+                counted.append("progress.output naming it")
+            if counted:
+                raise ContractError(
+                    package, "outputs",
+                    f"output {output['name']!r} is followed by mtime: a viewer rereads the whole file and its "
+                    f"rows come from the file, so it has no frames to count. Remove {' and '.join(counted)}",
+                )
         need("outputs", template_fields(output["path"]), f"output {output['name']!r} path")
         need("outputs", value_params(output.get("expected_steps")), f"output {output['name']!r} expected_steps")
         need("outputs", value_params(output.get("every")), f"output {output['name']!r} every")
@@ -846,12 +861,12 @@ def _check_semantics(contract: Contract) -> None:
         raise ContractError(package, "outputs", f"output {progress['output']!r} has every, but progress steps are its frames")
     if "step_pattern" in progress and "output" not in progress:
         for output in data["outputs"]:
-            if is_view(output) and "every" not in output:
+            if is_view(output) and "every" not in output and not is_reread(output):
                 raise ContractError(
                     package, "outputs",
                     f"output {output['name']!r} can't be followed live: progress counts the program's own "
                     f"{progress['unit']}s, so add every (the {progress['unit']}s per frame) to it, "
-                    "or point progress.output at it",
+                    "point progress.output at it, or follow it by mtime if it is read whole",
                 )
     need("progress", value_params(progress.get("total")), "total")
     for provider in ("progress.py", "artifacts.py"):

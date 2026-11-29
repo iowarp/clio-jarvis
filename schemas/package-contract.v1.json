@@ -79,13 +79,16 @@
         "expected_steps": { "$ref": "#/$defs/value" },
         "every": {
           "$ref": "#/$defs/value",
-          "description": "Snapshots only: the progress steps per frame, for example {param: dump_interval}, when progress counts the program's own steps rather than this output's frames. Frames are written at step first and each every steps after it, so after step s the output holds (s - first) // every + 1 frames, and none before first. Required on every snapshots output when progress names no output."
+          "description": "Snapshots only: the progress steps per frame, for example {param: dump_interval}, when progress counts the program's own steps rather than this output's frames. Frames are written at step first and each every steps after it, so after step s the output holds (s - first) // every + 1 frames, and none before first. Required on every snapshots output when progress names no output, except one followed by mtime."
         },
         "first": {
           "$ref": "#/$defs/value",
           "description": "With every: the step of the first frame, default 0. openEMS, LAMMPS, GROMACS, WarpX and WRF write one at step 0. Xcompact3d writes its first snapshot at itime = ioutput, so its first is {param: ioutput}."
         },
-        "follow": { "type": "object" },
+        "follow": {
+          "type": "object",
+          "description": "How a viewer follows the output (the view descriptor's follow). With signal mtime, such as a CSV of a value per reported timestep, the viewer rereads the whole file on each change and its rows come from the file, so the output has no frame count: no every, no expected_steps, and progress can't name it."
+        },
         "time": { "type": "object" },
         "display": { "type": "object" },
         "geometry": {
