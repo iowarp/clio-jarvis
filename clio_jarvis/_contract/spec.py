@@ -824,6 +824,7 @@ def _check_semantics(contract: Contract) -> None:
             view_names.add(output["name"])
         need("outputs", template_fields(output["path"]), f"output {output['name']!r} path")
         need("outputs", value_params(output.get("expected_steps")), f"output {output['name']!r} expected_steps")
+        need("outputs", value_params(output.get("every")), f"output {output['name']!r} every")
         for entry in output.get("geometry") or []:
             where = f"output {output['name']!r} geometry {entry['path']!r}"
             need("outputs", template_fields(entry["path"]), where)
@@ -840,6 +841,17 @@ def _check_semantics(contract: Contract) -> None:
                 raise ContractError(package, "progress", "step_pattern needs a named group 'step'")
     if "output" in progress and progress["output"] not in view_names:
         raise ContractError(package, "progress", f"points at {progress['output']!r}, which is not a snapshots output")
+    if "output" in progress and "every" in contract.output(progress["output"]):
+        raise ContractError(package, "outputs", f"output {progress['output']!r} has every, but progress steps are its frames")
+    if "step_pattern" in progress and "output" not in progress:
+        for output in data["outputs"]:
+            if is_view(output) and "every" not in output:
+                raise ContractError(
+                    package, "outputs",
+                    f"output {output['name']!r} can't be followed live: progress counts the program's own "
+                    f"{progress['unit']}s, so add every (the {progress['unit']}s per frame) to it, "
+                    "or point progress.output at it",
+                )
     need("progress", value_params(progress.get("total")), "total")
     for provider in ("progress.py", "artifacts.py"):
         path = contract.pkg_dir / provider

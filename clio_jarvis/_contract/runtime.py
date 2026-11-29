@@ -319,18 +319,21 @@ def _tree_size(path: Path) -> int:
 class ContractArtifactAdapter:
     """RL40 outputs as jarvis-cd artifacts.
 
-    Snapshots outputs carry their view descriptor and grow with each step.
-    Statistics, restart and result outputs are reported once, when the run
-    ends, if the run wrote them.
+    Snapshots outputs carry their view descriptor and grow with each step
+    line: the steps are their frames, or with every, they hold one frame at
+    step 0 and one each every steps after it. Statistics, restart and result
+    outputs are reported once, when the run ends, if the run wrote them.
     """
 
     def __init__(self, contract: Contract, config: Mapping[str, Any]) -> None:
         self.shared = _Shared(contract, config)
         self.reader = _LineReader(contract, config)
         self.outputs = list(contract.data["outputs"])
-        # Snapshots grow with the steps only when the steps are their frames; else they end with the run.
-        self.views = [output for output in self.outputs if is_view(output)] if self.shared.output else []
-        self.others = [output for output in self.outputs if output not in self.views]
+        self.views = [output for output in self.outputs if is_view(output)]
+        self.others = [output for output in self.outputs if not is_view(output)]
+        self.every = {
+            output["name"]: _positive_int(evaluate(output.get("every"), self.shared.config)) for output in self.views
+        }
         self.ids = {output["name"]: new_artifact_id() for output in self.outputs}
         self.state: dict[str, ArtifactState] = {}
         self.terminal = False
@@ -385,12 +388,15 @@ class ContractArtifactAdapter:
                 continue
             visible = self.shared.visible(event.step)
             for output in self.views:
-                state = ArtifactState.AVAILABLE if visible >= 1 else ArtifactState.PRODUCING
+                # With every, frames are written at step 0 and each every steps after it.
+                every = self.every[output["name"]]
+                frames = visible if every is None else visible // every + 1
+                state = ArtifactState.AVAILABLE if frames >= 1 else ArtifactState.PRODUCING
                 if self.state.get(output["name"]) is ArtifactState.AVAILABLE:
                     state = ArtifactState.AVAILABLE
                 self.state[output["name"]] = state
                 observations.append(
-                    self._observation(output, state, growing=True, step=event.step, visible=visible)
+                    self._observation(output, state, growing=True, step=event.step, visible=frames)
                 )
         return observations
 
