@@ -150,6 +150,8 @@ class _Shared:
         self.unit = progress["unit"]
         self.announces = progress.get("announces", "after-write")
         self.total = _positive_int(evaluate(progress.get("total"), self.config))
+        # An application counts steps; they are an output's frames only when progress names it.
+        self.steps = contract.kind != "service"
         self.output = contract.output(progress["output"]) if "output" in progress else None
         self.growing_view = self.view(growing=True) if self.output else None
 
@@ -162,7 +164,7 @@ class _Shared:
 
 
 class ContractProgressAdapter:
-    """RL40 progress: one record for each written step, with the output's view descriptor."""
+    """RL40 progress: one record for each step, with the output's view descriptor when steps are its frames."""
 
     def __init__(self, contract: Contract, config: Mapping[str, Any]) -> None:
         self.shared = _Shared(contract, config)
@@ -216,24 +218,22 @@ class ContractProgressAdapter:
         total = shared.total
         if total is not None and event.step > total:
             return None
-        record: dict[str, Any] = {
-            "schema": STEP_SCHEMA,
-            "output": shared.output["name"],
-            "step": event.step,
-            "visible_steps": shared.visible(event.step),
-            "fields": event.fields,
-            "view": shared.growing_view,
-        }
+        record: dict[str, Any] = {"schema": STEP_SCHEMA, "step": event.step, "fields": event.fields}
         if total is not None:
             record["expected_steps"] = total
         of_total = f" of {total}" if total is not None else ""
+        message = f"{self.package} reached {shared.unit} {event.step}{of_total}"
+        if shared.output is not None:
+            record.update(output=shared.output["name"], visible_steps=shared.visible(event.step),
+                          view=shared.growing_view)
+            message = f"{self.package} wrote {shared.unit} {event.step}{of_total} to {shared.output['name']}"
         return ProgressObservation(
             label="simulation",
             state=ProgressState.RUNNING,
             current=float(event.step),
             total=float(total) if total is not None else None,
             unit=shared.unit,
-            message=f"{self.package} wrote {shared.unit} {event.step}{of_total} to {shared.output['name']}",
+            message=message,
             metadata={"clio": record},
         )
 
@@ -260,15 +260,12 @@ class ContractProgressAdapter:
         self.terminal = True
         shared = self.shared
         metadata: dict[str, Any] = {"completion_signal": signal}
-        if shared.output is not None:
+        if shared.steps:
             last = self.reader.last_step
-            metadata["clio"] = {
-                "schema": STEP_SCHEMA,
-                "output": shared.output["name"],
-                "step": last,
-                "visible_steps": last,
-                "view": shared.view(growing=False),
-            }
+            metadata["clio"] = {"schema": STEP_SCHEMA, "step": last}
+            if shared.output is not None:
+                metadata["clio"].update(output=shared.output["name"], visible_steps=last,
+                                        view=shared.view(growing=False))
             current = float(last)
             total = float(shared.total) if shared.total is not None else None
             if total is not None and current > total:
@@ -292,10 +289,10 @@ class ContractProgressAdapter:
     def _failed(self, return_code: int) -> ProgressObservation:
         self.terminal = True
         shared = self.shared
-        total = float(shared.total) if shared.total is not None and shared.output else None
+        total = float(shared.total) if shared.total is not None and shared.steps else None
         current = float(min(self.reader.last_step, shared.total or self.reader.last_step)) if total else None
         return ProgressObservation(
-            label="simulation" if shared.output else "service",
+            label="simulation" if shared.steps else "service",
             state=ProgressState.FAILED,
             current=current,
             total=total,
@@ -331,8 +328,9 @@ class ContractArtifactAdapter:
         self.shared = _Shared(contract, config)
         self.reader = _LineReader(contract, config)
         self.outputs = list(contract.data["outputs"])
-        self.views = [output for output in self.outputs if is_view(output)]
-        self.others = [output for output in self.outputs if not is_view(output)]
+        # Snapshots grow with the steps only when the steps are their frames; else they end with the run.
+        self.views = [output for output in self.outputs if is_view(output)] if self.shared.output else []
+        self.others = [output for output in self.outputs if output not in self.views]
         self.ids = {output["name"]: new_artifact_id() for output in self.outputs}
         self.state: dict[str, ArtifactState] = {}
         self.terminal = False

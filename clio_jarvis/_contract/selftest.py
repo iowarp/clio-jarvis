@@ -307,38 +307,31 @@ class SelfTest:
         ]
         numbers = [event["metadata"]["clio"]["step"] for event in steps]
         report.facts["step_records"] = len(numbers)
-        report.check(
-            "one progress record per output step, 1..N",
-            numbers == list(range(1, int(expected or 0) + 1)),
-            f"{len(numbers)} records, expected {expected}; first {numbers[:3]} last {numbers[-3:]}",
-        )
-        bad = []
-        for event in steps:
-            clio = event["metadata"]["clio"]
-            try:
-                validate_view_descriptor(clio["view"])
-            except ValueError as exc:
-                bad.append(f"step {clio['step']}: {exc}")
-                continue
-            if not clio["view"].get("growing") or clio.get("expected_steps") != expected:
-                bad.append(f"step {clio['step']}: growing or expected_steps wrong")
-        report.check("every step record carries a valid growing view descriptor", not bad, bad[:3] or None)
-        if steps:
-            first = steps[0]["metadata"]["clio"]
-            visible = first["visible_steps"]
-            wanted = 0 if spec.get("announces") == "before-write" else 1
-            report.check("visible_steps follows announces", visible == wanted, f"step 1 shows {visible}")
-            report.facts["view_descriptor"] = first["view"]
-            stamps = [float(event.get("observed_at_epoch") or 0) for event in steps]
-            gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
-            if gaps:
-                report.facts["seconds_per_step_median"] = round(gaps[len(gaps) // 2], 2)
+        framed = "output" in spec
+        if framed:
+            report.check(
+                "one progress record per output step, 1..N",
+                numbers == list(range(1, int(expected or 0) + 1)),
+                f"{len(numbers)} records, expected {expected}; first {numbers[:3]} last {numbers[-3:]}",
+            )
+            self._check_frames(steps, expected, spec)
+        else:
+            # The program's own steps keep their real numbers, which may jump (500, 1000, ...).
+            report.check(
+                "progress records carry the program's steps, increasing",
+                bool(numbers) and all(b > a for a, b in zip(numbers, numbers[1:])),
+                f"{len(numbers)} records; first {numbers[:3]} last {numbers[-3:]}",
+            )
+        stamps = [float(event.get("observed_at_epoch") or 0) for event in steps]
+        gaps = sorted(b - a for a, b in zip(stamps, stamps[1:]))
+        if gaps:
+            report.facts["seconds_per_step_median"] = round(gaps[len(gaps) // 2], 2)
         last = progress[-1] if progress else {}
         clio = (last.get("metadata") or {}).get("clio") or {}
         view = clio.get("view") or {}
         report.check(
-            "last progress record is completed with a closed view",
-            last.get("state") == "completed" and view.get("growing") is False,
+            "last progress record is completed" + (" with a closed view" if framed else ""),
+            last.get("state") == "completed" and (not framed or view.get("growing") is False),
             f"{last.get('state')}, growing {view.get('growing')}",
         )
 
@@ -359,9 +352,30 @@ class SelfTest:
             exists = bool(glob.glob(path)) if output["path_kind"] == "glob" else Path(path).exists()
             report.check(f"output {output['name']} exists", exists, path)
             if exists:
-                self._check_with_reader(output, path, int(expected or 0))
+                self._check_with_reader(output, path, int(expected or 0) if framed else None)
 
-    def _check_with_reader(self, output: Mapping[str, Any], path: str, expected: int) -> None:
+    def _check_frames(self, steps: list[dict[str, Any]], expected: Any, spec: Mapping[str, Any]) -> None:
+        """Steps that are an output's frames: each carries its growing view."""
+        report = self.report
+        bad = []
+        for event in steps:
+            clio = event["metadata"]["clio"]
+            try:
+                validate_view_descriptor(clio["view"])
+            except ValueError as exc:
+                bad.append(f"step {clio['step']}: {exc}")
+                continue
+            if not clio["view"].get("growing") or clio.get("expected_steps") != expected:
+                bad.append(f"step {clio['step']}: growing or expected_steps wrong")
+        report.check("every step record carries a valid growing view descriptor", not bad, bad[:3] or None)
+        if steps:
+            first = steps[0]["metadata"]["clio"]
+            visible = first["visible_steps"]
+            wanted = 0 if spec.get("announces") == "before-write" else 1
+            report.check("visible_steps follows announces", visible == wanted, f"step 1 shows {visible}")
+            report.facts["view_descriptor"] = first["view"]
+
+    def _check_with_reader(self, output: Mapping[str, Any], path: str, expected: int | None) -> None:
         report = self.report
         if output.get("reader") != "ADIOS2VTXReader":
             return
@@ -379,7 +393,8 @@ class SelfTest:
             return
         seen = json.loads(line[len("VTXCHECK "):])
         report.facts[f"reader_{output['name']}"] = seen
-        report.check("reader sees every step", seen["steps"] == expected, f"{seen['steps']} of {expected}")
+        if expected is not None:
+            report.check("reader sees every step", seen["steps"] == expected, f"{seen['steps']} of {expected}")
         present = set(seen["point_arrays"]) | set(seen["cell_arrays"])
         missing = [name for name in arrays if name not in present]
         report.check("reader sees every array", not missing, missing or sorted(present))

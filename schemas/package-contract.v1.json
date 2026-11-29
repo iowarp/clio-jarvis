@@ -233,7 +233,7 @@
           "default": "after-write",
           "description": "Whether the step line is printed before or after the step reaches the output. With 'before-write', step k means k-1 steps are readable."
         },
-        "output":  { "type": "string", "description": "The output each step record points at." },
+        "output":  { "type": "string", "description": "The snapshots output whose frames the steps are; each step record then carries its view. Without it, the steps are the program's own (timesteps, iterations) and the records name no output." },
         "total": { "$ref": "#/$defs/value" },
         "done_pattern": { "type": "string" },
         "ready_pattern": { "type": "string", "description": "For a service: regex for the line that says the port is open." }
@@ -353,7 +353,7 @@
         "not": { "required": ["service"] },
         "properties": {
           "outputs": { "minItems": 1 },
-          "progress": { "required": ["step_pattern", "output", "total"] }
+          "progress": { "required": ["step_pattern", "total"] }
         }
       }
     }
