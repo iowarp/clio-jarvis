@@ -825,6 +825,7 @@ def _check_semantics(contract: Contract) -> None:
         need("outputs", template_fields(output["path"]), f"output {output['name']!r} path")
         need("outputs", value_params(output.get("expected_steps")), f"output {output['name']!r} expected_steps")
         need("outputs", value_params(output.get("every")), f"output {output['name']!r} every")
+        need("outputs", value_params(output.get("first")), f"output {output['name']!r} first")
         for entry in output.get("geometry") or []:
             where = f"output {output['name']!r} geometry {entry['path']!r}"
             need("outputs", template_fields(entry["path"]), where)

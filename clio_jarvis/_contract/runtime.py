@@ -321,7 +321,7 @@ class ContractArtifactAdapter:
 
     Snapshots outputs carry their view descriptor and grow with each step
     line: the steps are their frames, or with every, they hold one frame at
-    step 0 and one each every steps after it. Statistics, restart and result
+    step first (default 0) and one each every steps after it. Statistics, restart and result
     outputs are reported once, when the run ends, if the run wrote them.
     """
 
@@ -331,8 +331,12 @@ class ContractArtifactAdapter:
         self.outputs = list(contract.data["outputs"])
         self.views = [output for output in self.outputs if is_view(output)]
         self.others = [output for output in self.outputs if not is_view(output)]
-        self.every = {
-            output["name"]: _positive_int(evaluate(output.get("every"), self.shared.config)) for output in self.views
+        self.frames = {
+            output["name"]: (
+                _positive_int(evaluate(output.get("every"), self.shared.config)),
+                evaluate(output.get("first"), self.shared.config) or 0,
+            )
+            for output in self.views
         }
         self.ids = {output["name"]: new_artifact_id() for output in self.outputs}
         self.state: dict[str, ArtifactState] = {}
@@ -388,9 +392,12 @@ class ContractArtifactAdapter:
                 continue
             visible = self.shared.visible(event.step)
             for output in self.views:
-                # With every, frames are written at step 0 and each every steps after it.
-                every = self.every[output["name"]]
-                frames = visible if every is None else visible // every + 1
+                # With every, frames are written at step first and each every steps after it.
+                every, first = self.frames[output["name"]]
+                if every is None:
+                    frames = visible
+                else:
+                    frames = 0 if visible < first else (visible - first) // every + 1
                 state = ArtifactState.AVAILABLE if frames >= 1 else ArtifactState.PRODUCING
                 if self.state.get(output["name"]) is ArtifactState.AVAILABLE:
                     state = ArtifactState.AVAILABLE

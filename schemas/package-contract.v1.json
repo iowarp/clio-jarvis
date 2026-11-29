@@ -62,6 +62,7 @@
       "additionalProperties": false,
       "if": { "required": ["role"], "properties": { "role": { "not": { "const": "snapshots" } } } },
       "else": { "required": ["reader"] },
+      "dependentRequired": { "first": ["every"] },
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
         "role": {
@@ -78,7 +79,11 @@
         "expected_steps": { "$ref": "#/$defs/value" },
         "every": {
           "$ref": "#/$defs/value",
-          "description": "Snapshots only: the progress steps per frame, for example {param: dump_interval}, when progress counts the program's own steps rather than this output's frames. Frames are written at step 0 and each every steps after it, as openEMS dumps and LAMMPS dumps are, so after step s the output holds s // every + 1 frames. Required on every snapshots output when progress names no output."
+          "description": "Snapshots only: the progress steps per frame, for example {param: dump_interval}, when progress counts the program's own steps rather than this output's frames. Frames are written at step first and each every steps after it, so after step s the output holds (s - first) // every + 1 frames, and none before first. Required on every snapshots output when progress names no output."
+        },
+        "first": {
+          "$ref": "#/$defs/value",
+          "description": "With every: the step of the first frame, default 0. openEMS, LAMMPS, GROMACS, WarpX and WRF write one at step 0. Xcompact3d writes its first snapshot at itime = ioutput, so its first is {param: ioutput}."
         },
         "follow": { "type": "object" },
         "time": { "type": "object" },
