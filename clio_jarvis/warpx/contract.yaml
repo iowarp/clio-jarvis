@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: warpx
 title: WarpX
-version: 0.1.1
+version: 0.1.2
 kind: application
 summary: >-
   WarpX 24.10, the electromagnetic particle-in-cell code of the BLAST suite
@@ -124,11 +124,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-warpx plotfile I of M" once plotfile I is whole in plotfiles/.
+  # The package prints "clio-warpx plotfile N of M" once N plotfiles are whole in plotfiles/ (1 at step 0).
   step_pattern: '^clio-warpx plotfile (?P<step>\d+) of \d+'
   announces: after-write
   output: plotfiles
-  total: {div: [max_step, plot_interval]}
+  total: {add: [{div: [max_step, plot_interval]}, 1]}
   done_pattern: '^clio-warpx result \{"status": "ok"'
 
 provenance:

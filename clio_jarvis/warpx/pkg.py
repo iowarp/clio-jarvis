@@ -12,7 +12,7 @@ so a viewer that opened it at once would read half a file. The ``clio``
 diagnostic writes into ``writing/``; WarpX flushes a step's diagnostics
 before it prints ``STEP N ends.``, so on that line the package moves every
 plotfile up to iteration N into ``plotfiles/`` and prints one
-``clio-warpx plotfile I of M`` line, which the contract's progress pattern
+``clio-warpx plotfile N of M`` line (N plotfiles so far), which the contract's progress pattern
 counts. ``plotfiles/plt*`` is then a series of whole plotfiles that
 ParaView's AMReX reader follows as it grows.
 
@@ -115,11 +115,10 @@ class PlotfilePublisher:
     run's outputs.
     """
 
-    def __init__(self, inner: Callable[[str, str], None] | None, run_dir: Path, interval: int, total: int) -> None:
+    def __init__(self, inner: Callable[[str, str], None] | None, run_dir: Path, total: int) -> None:
         self.inner = inner
         self.writing = run_dir / WRITING
         self.plotfiles = run_dir / PLOTFILES
-        self.interval = interval
         self.total = total
         self.lock = threading.Lock()
         self.published: list[str] = []
@@ -185,13 +184,10 @@ class PlotfilePublisher:
                     shutil.rmtree(target)
                 os.rename(source, target)
                 self.published.append(name)
-                if iteration == 0:
-                    self.emit(f"clio-warpx initial plotfile {name}")
-                    continue
                 recent = self.step_wall[-50:]
                 seconds = sum(recent) / max(1, len(recent))
                 self.emit(
-                    f"clio-warpx plotfile {iteration // self.interval} of {self.total} {name} "
+                    f"clio-warpx plotfile {len(self.published)} of {self.total} {name} "
                     f"iteration {iteration} time {plotfile_time(target)} seconds per step {seconds:.3f}"
                 )
 
@@ -385,8 +381,8 @@ class Warpx(Application):
         self._remove_outputs(run_dir)
         (run_dir / WRITING).mkdir(parents=True)
         (run_dir / PLOTFILES).mkdir(parents=True)
-        interval = int(self.config["plot_interval"])
-        publisher = PlotfilePublisher(self.runtime_line_callback(), run_dir, interval, int(self.config["max_step"]) // interval)
+        total = int(self.config["max_step"]) // int(self.config["plot_interval"]) + 1
+        publisher = PlotfilePublisher(self.runtime_line_callback(), run_dir, total)
         began = time.monotonic()
         try:
             codes = self._mpi(self._command(run_dir), str(run_dir), publisher)

@@ -10,7 +10,7 @@ before the script's first ``run``: every ``dump_interval`` steps it writes one
 text frame (atom id, type, position and velocity) to ``dumps/``. A publisher
 thread reads each frame once it holds all its atoms, writes it as a VTK
 PolyData file ``frames/frame_<step>.vtp`` (atoms as points, the simulated time
-as TimeValue) and prints ``clio-lammps frame I of M``, which the contract's
+as TimeValue) and prints ``clio-lammps frame N of M`` (N frames so far), which the contract's
 progress pattern counts. ``frames/frame_*.vtp`` is a series of whole frames
 that ParaView's XML PolyData reader follows as it grows.
 
@@ -204,7 +204,7 @@ class FramePublisher(PollingPublisher):
                 self.published.append(step)
                 self.atoms = frame["count"]
                 self.emit(
-                    f"clio-lammps frame {len(self.published) - 1} of {self.total} {frame_name(step)} "
+                    f"clio-lammps frame {len(self.published)} of {self.total} {frame_name(step)} "
                     f"timestep {step} time {frame['time']} atoms {frame['count']} "
                     f"wall {time.monotonic() - self._began:.1f}"
                 )
@@ -390,7 +390,7 @@ class Lammps(Application):
         (run_dir / DUMPS).mkdir(parents=True)
         (run_dir / FRAMES).mkdir(parents=True)
         self._write_run_script(run_dir)
-        total = int(self.config["steps"]) // int(self.config["dump_interval"])
+        total = int(self.config["steps"]) // int(self.config["dump_interval"]) + 1
         publisher = FramePublisher(self.runtime_line_callback(), run_dir, total)
         command = " ".join([shlex.quote(self.clio_executable()), "-in", RUN_SCRIPT_NAME, "-log", LOG_NAME])
         began = time.monotonic()

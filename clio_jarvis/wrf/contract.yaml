@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: wrf
 title: WRF
-version: 0.1.3
+version: 0.1.4
 kind: application
 summary: >-
   WRF ARW 4.6 on a real-data case (em_real, dmpar). case_dir holds what
@@ -118,11 +118,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-wrf history N of M <file>" after history file N is written.
+  # The package prints "clio-wrf history N of M <file>" once N history files are written (1 at the start time).
   step_pattern: '^clio-wrf history (?P<step>\d+) of \d+'
   announces: after-write
   output: history
-  total: {div: [run_minutes, history_interval]}
+  total: {add: [{div: [run_minutes, history_interval]}, 1]}
   done_pattern: SUCCESS COMPLETE WRF
 
 provenance:

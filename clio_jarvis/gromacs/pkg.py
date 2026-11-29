@@ -20,7 +20,7 @@ flushes the full-precision trajectory md.trr after each frame, so a publisher
 thread reads each whole frame from it while mdrun runs, writes it as a VTK
 PolyData file ``frames/frame_<step>.vtp`` (atoms as points with their
 element, residue and velocity, the simulated time as TimeValue) and prints
-``clio-gromacs frame I of M``, which the contract's progress pattern counts.
+``clio-gromacs frame N of M`` (N frames so far), which the contract's progress pattern counts.
 
 The software is a Spack ``gromacs`` with MPI (``gmx_mpi``). MPI, the
 launcher, the nodes and the ranks per node come from JARVIS and the site's
@@ -264,7 +264,7 @@ class TrrPublisher(PollingPublisher):
                 self.published.append(frame["step"])
                 self.natoms, self.last_time = frame["natoms"], frame["time"]
                 self.emit(
-                    f"clio-gromacs frame {len(self.published) - 1} of {self.total} {frame_name(frame['step'])} "
+                    f"clio-gromacs frame {len(self.published)} of {self.total} {frame_name(frame['step'])} "
                     f"step {frame['step']} time {frame['time']:.4f} ps atoms {frame['natoms']} "
                     f"wall {time.monotonic() - self._began:.1f}"
                 )
@@ -492,7 +492,7 @@ class Gromacs(Application):
         began = time.monotonic()
         nsteps, interval = int(self.config["nsteps"]), int(self.config["frame_interval"])
         # One publisher sees every stage's lines and holds the providers' end until the verdict is written.
-        publisher = TrrPublisher(self.runtime_line_callback(), run_dir, nsteps // interval, None)
+        publisher = TrrPublisher(self.runtime_line_callback(), run_dir, nsteps // interval + 1, None)
         codes: dict[str, int] = {}
         stage_failure = None
         try:

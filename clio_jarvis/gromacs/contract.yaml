@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: gromacs
 title: GROMACS
-version: 0.1.1
+version: 0.1.2
 kind: application
 summary: >-
   GROMACS 2024.3, the biomolecular molecular dynamics code (proteins,
@@ -139,11 +139,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-gromacs frame I of M" once frame I is whole in frames/.
+  # The package prints "clio-gromacs frame N of M" once N frames are whole in frames/ (1 at step 0).
   step_pattern: '^clio-gromacs frame (?P<step>\d+) of \d+'
   announces: after-write
   output: frames
-  total: {div: [nsteps, frame_interval]}
+  total: {add: [{div: [nsteps, frame_interval]}, 1]}
   done_pattern: '^clio-gromacs result \{"status": "ok"'
 
 provenance:

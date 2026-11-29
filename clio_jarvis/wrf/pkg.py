@@ -114,8 +114,9 @@ def case_window(text: str) -> tuple[dt.datetime, dt.datetime]:
 class RslFollower:
     """Follows rank 0's ``rsl.out.0000`` and feeds its lines to the runtime callback.
 
-    It adds one ``clio-wrf history N of M`` line after each history write past the
-    first, which the contract's progress pattern counts, and holds the providers'
+    It adds one ``clio-wrf history N of M`` line after each history write, N
+    counting the files written so far (1 at the start-time file), which the
+    contract's progress pattern counts, and holds the providers'
     end of the run until :meth:`release`, so clio-run-result.json is among the
     run's outputs.
     """
@@ -179,14 +180,12 @@ class RslFollower:
         history = _HISTORY.match(text)
         if history:
             self.histories.append(history.group("file"))
-            written = len(self.histories) - 1
-            if written >= 1:
-                mean = sum(self.step_seconds[-50:]) / max(1, len(self.step_seconds[-50:]))
-                self(
-                    "stdout",
-                    f"clio-wrf history {written} of {self.total} {history.group('file')} "
-                    f"model time {self.model_time} seconds per step {mean:.3f}",
-                )
+            mean = sum(self.step_seconds[-50:]) / max(1, len(self.step_seconds[-50:]))
+            self(
+                "stdout",
+                f"clio-wrf history {len(self.histories)} of {self.total} {history.group('file')} "
+                f"model time {self.model_time} seconds per step {mean:.3f}",
+            )
             return
         if _SUCCESS in text:
             self.success = True
@@ -430,7 +429,7 @@ class Wrf(Application):
             if path.exists():
                 path.unlink()
         self._link_inputs(run_dir)
-        total = int(self.config["run_minutes"]) // int(self.config["history_interval"])
+        total = int(self.config["run_minutes"]) // int(self.config["history_interval"]) + 1
         follower = RslFollower(self.runtime_line_callback(), run_dir / "rsl.out.0000", total)
         follower.start()
         began = time.monotonic()
@@ -447,8 +446,9 @@ class Wrf(Application):
             raise RuntimeError(f"wrf failed: {result['cause']}; see {run_dir}/rsl.error.0000")
 
     def _verdict(self, run_dir: Path, follower: RslFollower, codes: dict[str, int], seconds: float) -> dict[str, Any]:
-        total = int(self.config["run_minutes"]) // int(self.config["history_interval"])
-        written = max(0, len(follower.histories) - 1)
+        # History is written at the start time too: one file per interval, plus that one.
+        total = int(self.config["run_minutes"]) // int(self.config["history_interval"]) + 1
+        written = len(follower.histories)
         failures = {host: code for host, code in codes.items() if code != 0}
         cause = None
         if failures:
@@ -456,7 +456,7 @@ class Wrf(Application):
         elif not follower.success:
             cause = f"rsl.out.0000 has no '{_SUCCESS}'"
         elif written < total:
-            cause = f"{written} of {total} history intervals written"
+            cause = f"{written} of {total} history files written"
         tail: list[str] = []
         error_log = run_dir / "rsl.error.0000"
         if cause and error_log.is_file():

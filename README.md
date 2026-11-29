@@ -249,7 +249,7 @@ interval, process grid and no restart writes. Configure refuses a run past
 the case's boundary data and a process count that leaves patches under 10
 cells a side, naming the largest count that fits. WRF dmpar logs to
 `rsl.out.*`, not stdout, so the package follows `rsl.out.0000` and prints
-`clio-wrf history N of M` after each history file, which the progress pattern
+`clio-wrf history N of M` after each history file (N counts the files, 1 at the start time), which the progress pattern
 counts; `clio-run-result.json` (`run-result`) has the verdict, steps and
 seconds per step. A public case is NCAR's v4.4 CONUS 12 km benchmark (425 x
 300 x 35, 72 s step, 12 h); the contract summary says which members to
@@ -275,7 +275,7 @@ configure refuses inputs that are not 3D or already name a diagnostic
 `clio`. WarpX writes a plotfile in place, so the package points `clio` at
 `writing/` and, when WarpX prints `STEP N ends.` (after that step's
 diagnostics are flushed), moves each plotfile up to step N into
-`plotfiles/` and prints `clio-warpx plotfile I of M`, which the progress
+`plotfiles/` and prints `clio-warpx plotfile N of M` (N counts the plotfiles, 1 at step 0), which the progress
 pattern counts. ParaView's `AMReXBoxLibGridReader` follows the series;
 the contract selects the field arrays, which that reader leaves off by
 default. `clio-run-result.json` (`run-result`) has the verdict, steps,
@@ -303,7 +303,7 @@ before the first `run`; configure refuses a script with no `run`, one that
 already names a dump `clio`, and, when its runs are plain numbers, `steps`
 that differ from their sum. A publisher reads each whole dump (every atom
 row present) and writes it as `frames/frame_<step>.vtp`, VTK PolyData with
-one point per atom, and prints `clio-lammps frame I of M`, which the
+one point per atom, and prints `clio-lammps frame N of M` (N counts the frames, 1 at the first), which the
 progress pattern counts. `clio-run-result.json` has the verdict and LAMMPS's
 own performance lines. The software is Spack's builtin `lammps` recipe, so a
 site's LAMMPS is reused; a script that needs an optional LAMMPS package
@@ -332,7 +332,7 @@ tools on one), then `grompp` of `md.mdp`, the mdp with `nsteps`, `nstxout`
 and `nstvout` set by the package, and `mdrun -deffnm md`. GROMACS flushes
 md.trr after each frame, so a publisher reads each whole frame and writes
 `frames/frame_<step>.vtp` (atoms as points with element, residue, solvent,
-velocity and speed, the time in ps) and prints `clio-gromacs frame I of M`.
+velocity and speed, the time in ps) and prints `clio-gromacs frame N of M` (N counts the frames, 1 at step 0).
 `clio-run-result.json` has the verdict and mdrun's ns per day. The software
 is Spack's builtin `gromacs` recipe (`gmx_mpi`), so a site's GROMACS is
 reused; force fields come with it.
