@@ -230,8 +230,10 @@ def fill(contract_fill: Mapping[str, str], config: Mapping[str, Any]) -> dict[st
 
 
 def package_files(pkg_dir: Path) -> list[Path]:
-    """Files that define a package's behaviour: its directory, plus the repository's
-    shared ``_*`` files and directories (``_contract``, ``_spack``)."""
+    """Files that define a package's behaviour: its directory, the repository's
+    shared ``_*`` files and directories (``_contract``, ``_spack``), and the
+    ``pyproject.toml`` beside the repository, whose ``[project].dependencies``
+    are the Python requirements relay provides once the package is reviewed."""
     repo = pkg_dir.parent
     roots = [pkg_dir, *(child for child in sorted(repo.iterdir()) if child.name.startswith("_"))]
     files: list[Path] = []
@@ -244,7 +246,17 @@ def package_files(pkg_dir: Path) -> list[Path]:
             if path.suffix in _HASH_EXCLUDE_SUFFIXES:
                 continue
             files.append(path)
+    project = repo.parent / "pyproject.toml"
+    if project.is_file():
+        files.append(project)
     return files
+
+
+def _package_path(path: Path, repo: Path) -> str:
+    """A package file's path in the digest: relative to the repository, with ``/``."""
+    if path.parent == repo.parent:
+        return f"../{path.name}"
+    return path.relative_to(repo).as_posix()
 
 
 def package_sha256(pkg_dir: Path) -> str:
@@ -252,13 +264,14 @@ def package_sha256(pkg_dir: Path) -> str:
 
     One line per file of :func:`package_files`, ``<sha256> <x|-> <path>``
     (``x`` when the owner may execute it, the path relative to the
-    repository with ``/``), the lines sorted bytewise and each ended by a
-    newline. Relay computes the same value on the site from the package in
-    the site's JARVIS root and pins a reviewed package by it (RL24, RL42).
+    repository with ``/``, so ``../pyproject.toml`` for the repository's
+    pyproject), the lines sorted bytewise and each ended by a newline. Relay
+    computes the same value on the site from the package in the site's
+    JARVIS root and pins a reviewed package by it (RL24, RL42).
     """
     repo = pkg_dir.parent
     lines = [
-        f"{file_sha256(path)} {'x' if path.stat().st_mode & 0o100 else '-'} {path.relative_to(repo).as_posix()}\n".encode()
+        f"{file_sha256(path)} {'x' if path.stat().st_mode & 0o100 else '-'} {_package_path(path, repo)}\n".encode()
         for path in package_files(pkg_dir)
     ]
     return hashlib.sha256(b"".join(sorted(lines))).hexdigest()

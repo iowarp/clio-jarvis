@@ -34,6 +34,21 @@ def test_packages_are_found():
     assert {"gray_scott", "gromacs", "lammps", "pvserver", "warpx", "wrf"} <= set(PACKAGES)
 
 
+def test_the_digest_covers_the_repositorys_pyproject(tmp_path):
+    # Relay installs the pyproject's requirements once a package is reviewed, so the
+    # reviewed digest covers it, as ../pyproject.toml, the way relay's site digest does.
+    package = tmp_path / "mine" / "solver"
+    package.mkdir(parents=True)
+    (package / "pkg.py").write_text("")
+    bare = spec.package_sha256(package)
+    project = tmp_path / "pyproject.toml"
+    project.write_text('[project]\nname = "mine"\ndependencies = ["jsonschema>=4.18"]\n')
+    assert project in spec.package_files(package)
+    covered = spec.package_sha256(package)
+    project.write_text('[project]\nname = "mine"\ndependencies = []\n')
+    assert len({bare, covered, spec.package_sha256(package)}) == 3
+
+
 @pytest.mark.parametrize("package", PACKAGES)
 def test_contract_loads(package):
     contract = load_contract(REPO_PACKAGES_DIR / package)
