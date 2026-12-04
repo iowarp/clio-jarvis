@@ -30,6 +30,12 @@ summary: >-
   again on the same port up to crash_restarts times (default 3), so a
   client can rejoin and rebuild its scene; the ready record counts crashes
   with the last one's output, and the stop record lists every crash.
+  Clients reach a front the supervisor holds on the port, spliced to
+  pvserver on a private port, so a client's dropped or reset leg ends
+  pvserver's session in order. A client that connects while a session is
+  held replaces it at once: the old leg is closed, pvserver restarts and
+  the new client joins it ("a new client replaced the held session" in the
+  log); the records count replacements.
 
 parameters:
   required: [nprocs, port]
@@ -104,7 +110,7 @@ service:
       port: {param: port}
       note: >-
         host is the node running rank 0 (the one running JARVIS) and port the
-        port pvserver listens on. pvserver binds 127.0.0.1 there, so a client
+        supervisor's front, spliced to pvserver. It binds 127.0.0.1 there, so a client
         reaches cs://host:port through an SSH tunnel to host. The runtime's
         protocol is tcp (base_url tcp://host:port), which needs jarvis-cd
         4007fd14 or newer; the ready message names cs://.
