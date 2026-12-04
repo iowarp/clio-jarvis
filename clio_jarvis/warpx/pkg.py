@@ -12,7 +12,7 @@ so a viewer that opened it at once would read half a file. The ``clio``
 diagnostic writes into ``writing/``; WarpX flushes a step's diagnostics
 before it prints ``STEP N ends.``, so on that line the package moves every
 plotfile up to iteration N into ``plotfiles/`` and prints one
-``clio-warpx plotfile I of M`` line, which the contract's progress pattern
+``clio-warpx plotfile N of M`` line (N plotfiles so far), which the contract's progress pattern
 counts. ``plotfiles/plt*`` is then a series of whole plotfiles that
 ParaView's AMReX reader follows as it grows.
 
@@ -35,7 +35,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from clio_jarvis._contract.base import ClioApplication
+from jarvis_cd.core.pkg import Application
+from jarvis_cd.shell import Exec, MpiExecInfo
 from clio_jarvis._contract.files import _relist_parents
 
 RESULT_SCHEMA = "clio.warpx-run.v1"
@@ -114,11 +115,10 @@ class PlotfilePublisher:
     run's outputs.
     """
 
-    def __init__(self, inner: Callable[[str, str], None] | None, run_dir: Path, interval: int, total: int) -> None:
+    def __init__(self, inner: Callable[[str, str], None] | None, run_dir: Path, total: int) -> None:
         self.inner = inner
         self.writing = run_dir / WRITING
         self.plotfiles = run_dir / PLOTFILES
-        self.interval = interval
         self.total = total
         self.lock = threading.Lock()
         self.published: list[str] = []
@@ -184,13 +184,10 @@ class PlotfilePublisher:
                     shutil.rmtree(target)
                 os.rename(source, target)
                 self.published.append(name)
-                if iteration == 0:
-                    self.emit(f"clio-warpx initial plotfile {name}")
-                    continue
                 recent = self.step_wall[-50:]
                 seconds = sum(recent) / max(1, len(recent))
                 self.emit(
-                    f"clio-warpx plotfile {iteration // self.interval} of {self.total} {name} "
+                    f"clio-warpx plotfile {len(self.published)} of {self.total} {name} "
                     f"iteration {iteration} time {plotfile_time(target)} seconds per step {seconds:.3f}"
                 )
 
@@ -206,15 +203,48 @@ class PlotfilePublisher:
             plain()
 
 
-class Warpx(ClioApplication):
+class Warpx(Application):
     """WarpX 3D on a native inputs file, with a growing series of AMReX plotfiles."""
 
     clio_program = "warpx.3d"
-    clio_probe_arguments = None
-    clio_capabilities = ("mpi_execution", "warpx_3d", "amrex_plotfile")
+
+    def run_dir(self) -> Path:
+        return Path(self.config.get("run_dir") or Path(str(self.shared_dir)) / "run")
+
+    def _ready(self) -> dict[str, Any]:
+        """The config with run_dir filled, as the run and the progress providers read it."""
+        self.config["run_dir"] = str(self.run_dir())
+        return self.config
+
+    def ppn(self) -> int | None:
+        """ppn, else cores_per_node; None leaves it to JARVIS's MPI launch inside the allocation."""
+        for name in ("ppn", "cores_per_node"):
+            value = self.config.get(name)
+            if value not in (None, ""):
+                return int(value)
+        return None
+
+    def _mpi(self, command: str, cwd: str, line_callback) -> dict[str, int]:
+        info = MpiExecInfo(
+            nprocs=int(self.config["nprocs"]),
+            ppn=self.ppn(),
+            hostfile=self.hostfile,
+            env=self.mod_env,
+            cwd=cwd,
+            line_callback=line_callback,
+        )
+        return dict(Exec(command, info).run().exit_code)
+
+    def _configure(self, **kwargs: Any) -> None:
+        """Write the run's input files on the configuring host, where relative paths are meant."""
+        super()._configure(**kwargs)
+        self._prepare(self._ready())
 
     def _configure_menu(self) -> list[dict[str, Any]]:
         return [
+            {"name": "install_method", "msg": "Installer for warpx", "type": str, "default": "spack"},
+            {"name": "install_query", "msg": "Spack spec; MPI stays the mpi virtual; +app is the warpx.3d executable", "type": str, "default": "warpx@24.10 +app +mpi dims=3 compute=noacc"},
+            {"name": "install_repos", "msg": "Spack repositories beyond the builtin one, relative to the package directory", "type": list, "default": ["../_spack"]},
             {"name": "nprocs", "msg": "MPI processes; WarpX spreads the grid's boxes over them (see the contract's sizing)", "type": int, "default": 8},
             {
                 "name": "ppn",
@@ -255,7 +285,7 @@ class Warpx(ClioApplication):
             {"name": "queue", "msg": "Batch queue; empty means the site default", "type": str, "default": ""},
         ]
 
-    def _clio_prepare(self, config: dict[str, Any]) -> None:
+    def _prepare(self, config: dict[str, Any]) -> None:
         steps, interval = int(config["max_step"]), int(config["plot_interval"])
         if steps % interval:
             raise ValueError(f"max_step {steps} must be a whole number of plot_interval {interval}")
@@ -345,17 +375,17 @@ class Warpx(ClioApplication):
                 path.unlink()
 
     def start(self) -> None:
-        self._clio_ensure_configured(prepare=True)
+        self._ready()
         run_dir = Path(self.config["run_dir"])
         # A rerun starts a fresh series; a viewer must not see the last run's plotfiles.
         self._remove_outputs(run_dir)
         (run_dir / WRITING).mkdir(parents=True)
         (run_dir / PLOTFILES).mkdir(parents=True)
-        interval = int(self.config["plot_interval"])
-        publisher = PlotfilePublisher(self.runtime_line_callback(), run_dir, interval, int(self.config["max_step"]) // interval)
+        total = int(self.config["max_step"]) // int(self.config["plot_interval"]) + 1
+        publisher = PlotfilePublisher(self.runtime_line_callback(), run_dir, total)
         began = time.monotonic()
         try:
-            codes = self._clio_mpi(self._command(run_dir), cwd=str(run_dir), line_callback=publisher, check=False)
+            codes = self._mpi(self._command(run_dir), str(run_dir), publisher)
         finally:
             publisher.publish(up_to=None)
         try:
@@ -402,5 +432,5 @@ class Warpx(ClioApplication):
         """WarpX runs to max_step."""
 
     def clean(self) -> None:
-        self._clio_ensure_configured(prepare=False)
+        self._ready()
         self._remove_outputs(Path(self.config["run_dir"]))

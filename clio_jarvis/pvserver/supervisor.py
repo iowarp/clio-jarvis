@@ -1,16 +1,30 @@
 #!/usr/bin/env python3
 """Run one pvserver for clio-jarvis and report its life in the state directory.
 
-The supervisor picks the port (0 asks for a free one) and starts pvserver bound
-to 127.0.0.1. It waits until the port is listening, then prints
-``clio-pvserver ready port=N`` and writes ``pvserver-ready.json``. It never
-connects to check the port, because pvserver serves the first client that
-connects.
+The supervisor picks the port (0 asks for a free one) and binds it on
+127.0.0.1 itself, as the front clients reach; pvserver listens on a private
+port behind it. It waits until pvserver is listening, then prints
+``clio-pvserver ready port=N`` and writes ``pvserver-ready.json`` (``port`` is
+the front's, ``server_port`` pvserver's). It never connects to check the port,
+because pvserver serves the first client that connects.
 
 pvserver serves one client session and exits when that client disconnects
 (this package does not use ``--multi-clients``). With ``--persist`` the
 supervisor then starts a new pvserver on the same port and prints
 ``clio-pvserver restarted port=N``, so the service outlives its clients.
+
+The front splices one client at a time to pvserver. However the client's leg
+ends (an orderly close or a reset), pvserver's own connection ends with an
+orderly close, so it ends its session normally. With ``--persist`` a client
+that connects while a session is held replaces it at once, with no idle
+grace: the held leg can be dead without either end knowing (a dropped
+forward, a sleeping laptop), and the only client is one that rebuilds its
+scene on rejoin. The supervisor closes the old leg, restarts pvserver
+(stopping it if it has not ended REPLACE_WAIT_SECONDS later), splices the new
+client, and writes "a new client replaced the held session" in its log, its
+output (``clio-pvserver replaced port=N``) and the service runtime. The ready
+and stop records count ``replacements``. Without ``--persist`` a second client
+is closed: the service ends with its one session.
 
 With ``--crash-restarts N`` a pvserver that crashes (a nonzero exit or a
 signal, such as a segfault in a filter) is started again on the same port up
@@ -212,6 +226,7 @@ CAUSE_MESSAGES = {
     "mpi_init_failed": "MPI initialisation failed",
     "library_missing": "a shared library was not found on a node",
     "pvserver_failed": "pvserver could not bind its port",
+    "port_unavailable": "the supervisor could not bind the client port",
     "report_failed": "the service runtime record could not be written",
 }
 
@@ -433,6 +448,211 @@ class RuntimeReport:
         return True
 
 
+#: Bytes a splice moves per read.
+SPLICE_CHUNK = 1 << 18
+
+#: Seconds a replaced session's pvserver gets to end on the closed leg before it is stopped.
+REPLACE_WAIT_SECONDS = 5
+
+#: Why a held session ends when a new client arrives; the log and the runtime say it.
+REPLACED = "a new client replaced the held session"
+
+
+def signal_group(server: subprocess.Popen, hard: bool) -> None:
+    """TERM (KILL when ``hard``) the server's process group; the process alone where
+    the OS has no process groups (Windows)."""
+    try:
+        if hasattr(os, "killpg"):
+            os.killpg(server.pid, signal.SIGKILL if hard else signal.SIGTERM)
+        elif hard:
+            server.kill()
+        else:
+            server.terminate()
+    except (ProcessLookupError, PermissionError, OSError):
+        pass
+
+
+class Front:
+    """The port clients reach. pvserver listens on a private port behind it.
+
+    A client is spliced to pvserver byte for byte, one session per pvserver. A
+    client that arrives while a session is held replaces it at once (with
+    ``replace``, the supervisor's --persist): the old client's leg is closed,
+    pvserver gets an orderly end of stream and is restarted, and the new client
+    is spliced to the new pvserver. A dead leg (a dropped forward, a sleeping
+    laptop, a reset) therefore never keeps the service from its next client,
+    and pvserver never sees a reset: whatever the client's leg does, its own
+    connection ends with an orderly close. A client that arrives while pvserver
+    restarts waits, accepted, until it listens; the newest waiting client wins.
+    """
+
+    def __init__(self, port: int, wake: threading.Event, replace: bool) -> None:
+        self.listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        if os.name == "nt":
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        else:
+            self.listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        try:
+            self.listener.bind((BIND, port))
+        except OSError:
+            self.listener.close()
+            raise
+        self.port: int = self.listener.getsockname()[1]
+        self.wake = wake
+        self.replace = replace
+        self.lock = threading.Lock()
+        self.backend: int | None = None
+        self.pending: socket.socket | None = None
+        self.legs: tuple[socket.socket, socket.socket] | None = None
+        # The held client's leg is open: a client arriving now replaces a session.
+        # Once it has ended (a disconnect, a port probe) pvserver is only ending its session.
+        self.held = False
+        self.replaced = False
+        self.replaced_at: float | None = None
+        self.closed = False
+
+    def open(self) -> None:
+        self.listener.listen(8)
+        threading.Thread(target=self._accept, daemon=True).start()
+
+    def serving(self, port: int) -> None:
+        """pvserver listens on ``port`` and can take one session."""
+        with self.lock:
+            self.backend = port
+            self._dispatch()
+
+    def down(self) -> None:
+        """pvserver is gone or going: hold new clients until it listens again."""
+        with self.lock:
+            self.backend = None
+
+    def take_replaced(self) -> bool | None:
+        """Once after a new client arrived while pvserver still had a session:
+        True when it replaced a held session, False when that session's client
+        had already gone; None when no client arrived."""
+        with self.lock:
+            arrived = self.replaced_at is not None
+            replaced, self.replaced, self.replaced_at = self.replaced, False, None
+            return replaced if arrived else None
+
+    def close(self) -> None:
+        with self.lock:
+            if self.closed:
+                return
+            self.closed = True
+            legs, pending, self.legs, self.pending, self.held = self.legs, self.pending, None, None, False
+        for sock in [self.listener, pending, *(legs or ())]:
+            if sock is not None:
+                _shut(sock)
+                sock.close()
+
+    def _accept(self) -> None:
+        while True:
+            try:
+                client, _address = self.listener.accept()
+            except OSError:
+                return
+            client.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+            with self.lock:
+                if self.closed:
+                    client.close()
+                    return
+                if self.legs is not None and not self.replace:
+                    # pvserver serves one session and the service ends with it.
+                    client.close()
+                    continue
+                if self.pending is not None:
+                    self.pending.close()
+                self.pending = client
+                if self.legs is not None:
+                    # pvserver's end of stream is sent here too: a read blocked on
+                    # the old leg need not wake on every OS.
+                    old_client, old_server = self.legs
+                    _shut(old_client)
+                    try:
+                        old_server.shutdown(socket.SHUT_WR)
+                    except OSError:
+                        pass
+                    self.replaced = self.replaced or self.held
+                    self.legs, self.held = None, False
+                    self.replaced_at = time.monotonic()
+                    self.wake.set()
+                self._dispatch()
+
+    def _dispatch(self) -> None:
+        """Splice the waiting client to pvserver when it can take a session (lock held)."""
+        if self.closed or self.pending is None or self.backend is None or self.legs is not None:
+            return
+        try:
+            server = socket.create_connection((BIND, self.backend), timeout=5)
+        except OSError:
+            self.backend = None  # it went away; the supervisor restarts it and calls serving()
+            return
+        server.settimeout(None)
+        server.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+        client, self.pending, self.backend = self.pending, None, None
+        legs = (client, server)
+        self.legs, self.held = legs, True
+        threading.Thread(target=self._client_to_server, args=legs, daemon=True).start()
+        threading.Thread(target=self._server_to_client, args=legs, daemon=True).start()
+
+    def _client_to_server(self, client: socket.socket, server: socket.socket) -> None:
+        """Pass the client's bytes on; when its leg ends however it ends (FIN,
+        reset, replaced), pvserver gets an orderly end of stream."""
+        buffer = bytearray(SPLICE_CHUNK)
+        view = memoryview(buffer)
+        try:
+            while True:
+                count = client.recv_into(buffer)
+                if not count:
+                    break
+                server.sendall(view[:count])
+        except OSError:
+            _shut(client)
+        with self.lock:
+            if self.legs is not None and self.legs[0] is client:
+                self.held = False
+        try:
+            server.shutdown(socket.SHUT_WR)
+        except OSError:
+            pass
+
+    def _server_to_client(self, client: socket.socket, server: socket.socket) -> None:
+        """Pass pvserver's bytes on until it closes, reading on after the client
+        is gone so pvserver's own close stays orderly."""
+        buffer = bytearray(SPLICE_CHUNK)
+        view = memoryview(buffer)
+        sending = True
+        try:
+            while True:
+                count = server.recv_into(buffer)
+                if not count:
+                    break
+                if sending:
+                    try:
+                        client.sendall(view[:count])
+                    except OSError:
+                        sending = False
+                        _shut(client)
+        except OSError:
+            pass
+        # Shut before closing, so the other splice thread wakes from its read.
+        _shut(client)
+        _shut(server)
+        server.close()
+        client.close()
+        with self.lock:
+            if self.legs is not None and self.legs[1] is server:
+                self.legs, self.held = None, False
+
+
+def _shut(sock: socket.socket) -> None:
+    try:
+        sock.shutdown(socket.SHUT_RDWR)
+    except OSError:
+        pass
+
+
 class Supervisor:
     def __init__(self, args: argparse.Namespace) -> None:
         self.args = args
@@ -450,6 +670,8 @@ class Supervisor:
         self.launch_env: dict | None = None
         self.linger_requested = False
         self.linger: dict | None = None
+        self.front: Front | None = None
+        self.replacements = 0
 
     def say(self, text: str) -> None:
         if not self.stdout_open:
@@ -604,16 +826,31 @@ class Supervisor:
         # SIGUSR1's default action would end this process.
         for number in (signal.SIGTERM, signal.SIGINT):
             signal.signal(number, self.on_signal)
-        signal.signal(signal.SIGUSR1, self.on_linger)
-        signal.signal(signal.SIGHUP, signal.SIG_IGN)
-        signal.signal(signal.SIGPIPE, signal.SIG_IGN)
+        # Windows has no SIGUSR1, SIGHUP or SIGPIPE; there the package cannot ask
+        # for a linger and the rest serves the same.
+        if hasattr(signal, "SIGUSR1"):
+            signal.signal(signal.SIGUSR1, self.on_linger)
+        for name in ("SIGHUP", "SIGPIPE"):
+            if hasattr(signal, name):
+                signal.signal(getattr(signal, name), signal.SIG_IGN)
         (self.state_dir / PID_FILE).write_text(f"{os.getpid()}\n", encoding="ascii")
 
-        port = args.port or free_port()
         started = now()
         clock = time.monotonic()
         log = open(self.state_dir / LOG_FILE, "a", encoding="utf-8")
         host = socket.gethostname()
+        try:
+            front = self.front = Front(args.port, self.wake, replace=bool(args.persist))
+        except OSError as error:
+            log.write(f"# {now()} could not bind the client port {args.port}: {error}\n")
+            self.recent.append(f"bind {BIND}:{args.port}: {error}")
+            self.stop_reason = "failed-to-start"
+            self.cause = self.diagnosis("port_unavailable")
+            self.say(f"clio-pvserver failed to start cause=port_unavailable: {self.cause['message']}")
+            return self.finish(log, args.port, started, None, 0, None)
+        # Clients reach the front's port; pvserver listens on a private one behind it.
+        port = front.port
+        server_port = free_port()
         try:
             runtime = RuntimeReport(args, port, log)
         except Exception as error:
@@ -621,7 +858,7 @@ class Supervisor:
             self.say(f"clio-pvserver service runtime unavailable: {error}")
             self.stop_reason = "report-failed"
             return self.finish(log, port, started, None, 0, None)
-        server, reader = self.launch(port, log)
+        server, reader = self.launch(server_port, log)
         if not runtime("starting", f"pvserver launched on {host}; waiting for rank 0 to listen on port {port}"):
             self.stop_reason = "report-failed"
 
@@ -629,9 +866,11 @@ class Supervisor:
         restarts = 0
         crashes: list[dict] = []
         if self.stop_reason is None:
-            why = self.wait_listening(server, port)
+            why = self.wait_listening(server, server_port)
             if why is None:
                 ready_at = now()
+                front.open()
+                front.serving(server_port)
             elif why == "stopped_before_ready":
                 self.cause = self.diagnosis(why)
             else:
@@ -646,6 +885,7 @@ class Supervisor:
                 "host": host,
                 "bind": BIND,
                 "port": port,
+                "server_port": server_port,
                 "url": f"cs://{BIND}:{port}",
                 "connect_id": args.connect_id or None,
                 "persist": bool(args.persist),
@@ -659,6 +899,7 @@ class Supervisor:
                 "linger": args.linger,
                 "lingering": False,
                 "restarts": 0,
+                "replacements": 0,
                 "crashes": 0,
                 "crash_restarts": args.crash_restarts,
             }
@@ -706,26 +947,45 @@ class Supervisor:
                     self.stop_reason = "max-lifetime"
                     break
                 code = server.poll()
+                replaced_at = front.replaced_at
+                if code is None and replaced_at is not None and time.monotonic() - replaced_at >= REPLACE_WAIT_SECONDS:
+                    # The closed leg did not end it (a render in progress, a wedge): stop it.
+                    code = self.stop_server(server)
                 if code is None:
-                    self.wake.wait(0.5)
+                    if self.wake.wait(0.5):
+                        self.wake.clear()
                     continue
+                front.down()
                 reader.join(timeout=5)
                 # A job-wide TERM reaches pvserver and this process together:
                 # give the signal a moment to land before calling it an exit.
                 self.wake.wait(1.0)
                 if self.stop_reason is not None:
                     break
-                # A clean exit after a client session is pvserver's normal end of
-                # session; a crash (a nonzero exit or a signal) restarts within
-                # the crash budget; anything else ends the service.
-                session_ended = args.persist and code == 0 and self.client_seen.is_set()
-                if session_ended:
+                # A new client replacing the held session restarts pvserver
+                # whatever its exit; a clean exit after a client session is
+                # pvserver's normal end of session; a crash (a nonzero exit or a
+                # signal) restarts within the crash budget; anything else ends the
+                # service.
+                arrived = front.take_replaced() if args.persist else None
+                replaced = arrived is True
+                # A client that came after the held one had gone: pvserver was ending
+                # that session (or was stopped for it) and this is its normal end.
+                session_ended = args.persist and (arrived is not None or (code == 0 and self.client_seen.is_set()))
+                if replaced:
+                    restarts += 1
+                    self.replacements += 1
+                    log.write(f"# {now()} {REPLACED}; restarting pvserver (exit {code}) behind port {port}\n")
+                    log.flush()
+                    runtime("degraded", f"{REPLACED}; restarting pvserver on port {port} (restart {restarts})")
+                    self.say(f"clio-pvserver replaced port={port}: {REPLACED}")
+                elif session_ended:
                     restarts += 1
                     runtime("degraded", f"pvserver client session ended; restarting on port {port} (restart {restarts})")
                 elif code != 0 and len(crashes) < args.crash_restarts:
                     crash = self.crash_note(code)
                     crashes.append(crash)
-                    self.reap(server, port)
+                    self.reap(server, server_port)
                     runtime(
                         "degraded",
                         f"pvserver crashed ({crash['how']}); restarting on port {port} "
@@ -737,16 +997,18 @@ class Supervisor:
                         crashes.append(self.crash_note(code))
                     self.stop_reason = "server-exited"
                     break
-                server, reader = self.launch(port, log)
-                why = self.wait_listening(server, port)
+                server, reader = self.launch(server_port, log)
+                why = self.wait_listening(server, server_port)
                 if why is not None:
                     if why != "stopped_before_ready":
                         self.stop_reason = self.stop_reason or "failed-to-restart"
                         self.cause = self.diagnosis(why)
                     break
+                front.serving(server_port)
                 ready.update(
                     server_pid=server.pid,
                     restarts=restarts,
+                    replacements=self.replacements,
                     restarted_at=now(),
                     crashes=len(crashes),
                     crash_restarts=args.crash_restarts,
@@ -798,10 +1060,7 @@ class Supervisor:
         """Kill what is left of a crashed server's process group (ranks on this
         node, a wedged mpiexec) and wait for its port to close, so the restart
         is not taken as ready on the old socket."""
-        try:
-            os.killpg(server.pid, signal.SIGKILL)
-        except (ProcessLookupError, PermissionError):
-            pass
+        signal_group(server, hard=True)
         deadline = time.monotonic() + self.args.grace
         while listening(port) and time.monotonic() < deadline:
             time.sleep(0.2)
@@ -825,6 +1084,8 @@ class Supervisor:
         server_code: int | None,
         crashes: list[dict] | None = None,
     ) -> int:
+        if self.front is not None:
+            self.front.close()
         stopped = now()
         self.end_linger("elapsed" if self.stop_reason == "linger-ended" else str(self.stop_reason))
         record = {
@@ -837,6 +1098,7 @@ class Supervisor:
             "ready_at": ready_at,
             "stopped_at": stopped,
             "restarts": restarts,
+            "replacements": self.replacements,
             "crashes": crashes or [],
             "crash_restarts": self.args.crash_restarts,
             "server_exit_code": server_code,
@@ -868,17 +1130,11 @@ class Supervisor:
         other nodes (through ssh or srun) and exits once they have.
         """
         if server.poll() is None:
-            try:
-                os.killpg(server.pid, signal.SIGTERM)
-            except ProcessLookupError:
-                pass
+            signal_group(server, hard=False)
             try:
                 server.wait(timeout=self.args.grace)
             except subprocess.TimeoutExpired:
-                try:
-                    os.killpg(server.pid, signal.SIGKILL)
-                except ProcessLookupError:
-                    pass
+                signal_group(server, hard=True)
                 server.wait()
         return server.returncode
 

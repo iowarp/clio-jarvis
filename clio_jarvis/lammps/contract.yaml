@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: lammps
 title: LAMMPS
-version: 0.1.1
+version: 0.1.2
 kind: application
 summary: >-
   LAMMPS 29Aug2024 (update 1), Sandia's classical molecular dynamics code
@@ -28,13 +28,6 @@ summary: >-
   is. Styles from other LAMMPS packages need a site build that has them.
   MPI, the launcher, the nodes and the ranks per node come from the site
   through JARVIS, never from the script.
-install:
-  method: spack
-  # MPI stays the mpi virtual, so the site's MPI is reused; Spack's builtin
-  # lammps recipe builds lmp with the default packages.
-  query: lammps@20240829.1 +mpi
-  repos: []
-
 parameters:
   required: [nprocs, script, steps, dump_interval]
   properties:
@@ -123,11 +116,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-lammps frame I of M" once frame I is whole in frames/.
+  # The package prints "clio-lammps frame N of M" once N frames are whole in frames/ (1 at the first).
   step_pattern: '^clio-lammps frame (?P<step>\d+) of \d+'
   announces: after-write
   output: frames
-  total: {div: [steps, dump_interval]}
+  total: {add: [{div: [steps, dump_interval]}, 1]}
   done_pattern: '^clio-lammps result \{"status": "ok"'
 
 provenance:

@@ -31,7 +31,8 @@ from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
-from clio_jarvis._contract.base import ClioApplication
+from jarvis_cd.core.pkg import Application
+from jarvis_cd.shell import Exec, MpiExecInfo
 from clio_jarvis._contract.fetch import fetch_archive
 from clio_jarvis._contract.spec import in_job
 
@@ -113,8 +114,9 @@ def case_window(text: str) -> tuple[dt.datetime, dt.datetime]:
 class RslFollower:
     """Follows rank 0's ``rsl.out.0000`` and feeds its lines to the runtime callback.
 
-    It adds one ``clio-wrf history N of M`` line after each history write past the
-    first, which the contract's progress pattern counts, and holds the providers'
+    It adds one ``clio-wrf history N of M`` line after each history write, N
+    counting the files written so far (1 at the start-time file), which the
+    contract's progress pattern counts, and holds the providers'
     end of the run until :meth:`release`, so clio-run-result.json is among the
     run's outputs.
     """
@@ -178,14 +180,12 @@ class RslFollower:
         history = _HISTORY.match(text)
         if history:
             self.histories.append(history.group("file"))
-            written = len(self.histories) - 1
-            if written >= 1:
-                mean = sum(self.step_seconds[-50:]) / max(1, len(self.step_seconds[-50:]))
-                self(
-                    "stdout",
-                    f"clio-wrf history {written} of {self.total} {history.group('file')} "
-                    f"model time {self.model_time} seconds per step {mean:.3f}",
-                )
+            mean = sum(self.step_seconds[-50:]) / max(1, len(self.step_seconds[-50:]))
+            self(
+                "stdout",
+                f"clio-wrf history {len(self.histories)} of {self.total} {history.group('file')} "
+                f"model time {self.model_time} seconds per step {mean:.3f}",
+            )
             return
         if _SUCCESS in text:
             self.success = True
@@ -228,15 +228,53 @@ class RslFollower:
             time.sleep(0.5)
 
 
-class Wrf(ClioApplication):
+class Wrf(Application):
     """WRF ARW on a real-data case with netCDF history output."""
 
     clio_program = "wrf.exe"
-    clio_probe_arguments = None
-    clio_capabilities = ("mpi_execution", "wrf_em_real", "netcdf_history")
+
+    def run_dir(self) -> Path:
+        return Path(self.config.get("run_dir") or Path(str(self.shared_dir)) / "run")
+
+    def _ready(self) -> dict[str, Any]:
+        """The config with run_dir filled, as the run and the progress providers read it."""
+        self.config["run_dir"] = str(self.run_dir())
+        return self.config
+
+    def ppn(self) -> int | None:
+        """ppn, else cores_per_node; None leaves it to JARVIS's MPI launch inside the allocation."""
+        for name in ("ppn", "cores_per_node"):
+            value = self.config.get(name)
+            if value not in (None, ""):
+                return int(value)
+        return None
+
+    def _runs_here(self) -> bool:
+        """True when the ranks run on this host only (no hostfile, or a local one)."""
+        hostfile = self.hostfile
+        return hostfile is None or not len(hostfile) or hostfile.is_local()
+
+    def _mpi(self, command: str, cwd: str, line_callback) -> dict[str, int]:
+        info = MpiExecInfo(
+            nprocs=int(self.config["nprocs"]),
+            ppn=self.ppn(),
+            hostfile=self.hostfile,
+            env=self.mod_env,
+            cwd=cwd,
+            line_callback=line_callback,
+        )
+        return dict(Exec(command, info).run().exit_code)
+
+    def _configure(self, **kwargs: Any) -> None:
+        """Write the run's input files on the configuring host, where relative paths are meant."""
+        super()._configure(**kwargs)
+        self._prepare(self._ready())
 
     def _configure_menu(self) -> list[dict[str, Any]]:
         return [
+            {"name": "install_method", "msg": "Installer for wrf", "type": str, "default": "spack"},
+            {"name": "install_query", "msg": "Spack spec; MPI stays the mpi virtual, so the site's MPI and any site WRF are reused", "type": str, "default": "wrf@4.6.1 build_type=dmpar compile_type=em_real"},
+            {"name": "install_repos", "msg": "Spack repositories beyond the builtin one, relative to the package directory", "type": list, "default": []},
             {"name": "nprocs", "msg": "MPI processes; WRF splits domain 1 into an nproc_x x nproc_y grid of patches (see the contract's sizing)", "type": int, "default": 40},
             {
                 "name": "ppn",
@@ -275,12 +313,12 @@ class Wrf(ClioApplication):
             {"name": "queue", "msg": "Batch queue; empty means the site default", "type": str, "default": ""},
         ]
 
-    def _clio_prepare(self, config: dict[str, Any]) -> None:
+    def _prepare(self, config: dict[str, Any]) -> None:
         case = Path(os.path.expanduser(str(config["case_dir"])))
         missing = [name for name in _CASE_FILES if not (case / name).is_file()]
         url = str(config.get("case_url") or "")
         if missing and url:
-            if not in_job() and not self._clio_runs_here():
+            if not in_job() and not self._runs_here():
                 # A scheduled pipeline configured on its submitting host: the job fetches.
                 return
             fetch_archive(
@@ -385,18 +423,18 @@ class Wrf(ClioApplication):
         return [*run_dir.glob("wrfout_d01_*"), *run_dir.glob("wrfrst_d01_*"), *run_dir.glob("rsl.*"), run_dir / RESULT_NAME]
 
     def start(self) -> None:
-        self._clio_ensure_configured(prepare=True)
+        self._prepare(self._ready())
         run_dir = Path(self.config["run_dir"])
         for path in self._run_outputs(run_dir):
             if path.exists():
                 path.unlink()
         self._link_inputs(run_dir)
-        total = int(self.config["run_minutes"]) // int(self.config["history_interval"])
+        total = int(self.config["run_minutes"]) // int(self.config["history_interval"]) + 1
         follower = RslFollower(self.runtime_line_callback(), run_dir / "rsl.out.0000", total)
         follower.start()
         began = time.monotonic()
         try:
-            codes = self._clio_mpi(self.clio_executable(), cwd=str(run_dir), line_callback=follower, check=False)
+            codes = self._mpi(self.clio_program, str(run_dir), follower)
         finally:
             follower.stop()
         try:
@@ -408,8 +446,9 @@ class Wrf(ClioApplication):
             raise RuntimeError(f"wrf failed: {result['cause']}; see {run_dir}/rsl.error.0000")
 
     def _verdict(self, run_dir: Path, follower: RslFollower, codes: dict[str, int], seconds: float) -> dict[str, Any]:
-        total = int(self.config["run_minutes"]) // int(self.config["history_interval"])
-        written = max(0, len(follower.histories) - 1)
+        # History is written at the start time too: one file per interval, plus that one.
+        total = int(self.config["run_minutes"]) // int(self.config["history_interval"]) + 1
+        written = len(follower.histories)
         failures = {host: code for host, code in codes.items() if code != 0}
         cause = None
         if failures:
@@ -417,7 +456,7 @@ class Wrf(ClioApplication):
         elif not follower.success:
             cause = f"rsl.out.0000 has no '{_SUCCESS}'"
         elif written < total:
-            cause = f"{written} of {total} history intervals written"
+            cause = f"{written} of {total} history files written"
         tail: list[str] = []
         error_log = run_dir / "rsl.error.0000"
         if cause and error_log.is_file():
@@ -446,7 +485,7 @@ class Wrf(ClioApplication):
         """WRF runs to its end time."""
 
     def clean(self) -> None:
-        self._clio_ensure_configured(prepare=False)
+        self._ready()
         for path in self._run_outputs(Path(self.config["run_dir"])):
             if path.exists():
                 path.unlink()

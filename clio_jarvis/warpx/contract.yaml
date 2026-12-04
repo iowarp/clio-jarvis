@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: warpx
 title: WarpX
-version: 0.1.1
+version: 0.1.2
 kind: application
 summary: >-
   WarpX 24.10, the electromagnetic particle-in-cell code of the BLAST suite
@@ -27,15 +27,6 @@ summary: >-
   Yee solver, plotfile diagnostics and no embedded boundary run on any build.
   MPI, the launcher, the nodes and the ranks per node come from the site
   through JARVIS, never from the inputs.
-install:
-  method: spack
-  # MPI stays the mpi virtual, so the site's MPI is reused. ~qed: its PICSAR
-  # source would be downloaded inside the build, which compute nodes may not
-  # allow. +app is the warpx.3d executable the package runs. spack/'s
-  # clio.warpx is the builtin recipe with its ~python build targets fixed.
-  query: warpx@24.10 +app +mpi dims=3 compute=noacc ~qed
-  repos: [spack]
-
 parameters:
   required: [nprocs, inputs, max_step, plot_interval]
   properties:
@@ -133,11 +124,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-warpx plotfile I of M" once plotfile I is whole in plotfiles/.
+  # The package prints "clio-warpx plotfile N of M" once N plotfiles are whole in plotfiles/ (1 at step 0).
   step_pattern: '^clio-warpx plotfile (?P<step>\d+) of \d+'
   announces: after-write
   output: plotfiles
-  total: {div: [max_step, plot_interval]}
+  total: {add: [{div: [max_step, plot_interval]}, 1]}
   done_pattern: '^clio-warpx result \{"status": "ok"'
 
 provenance:
@@ -145,7 +136,7 @@ provenance:
     - "{run_dir}/inputs"
     - "{run_dir}/clio-case.json"
   upstream:
-    - name: WarpX 24.10 (3D, MPI, noacc, ~qed), as Spack's builtin warpx recipe builds it
+    - name: WarpX 24.10 (3D, MPI, noacc, QED with PICSAR 24.09), as Spack's builtin warpx recipe builds it
       version: "24.10"
       url: https://github.com/BLAST-WarpX/warpx/tree/24.10
 

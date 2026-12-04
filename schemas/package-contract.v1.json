@@ -15,7 +15,7 @@
     "install_repos": {
       "type": "array",
       "items": { "type": "string", "minLength": 1 },
-      "description": "spack only: Spack repositories holding recipes the query needs beyond Spack's builtin, relative to the clio-jarvis repository root."
+      "description": "spack only: Spack repositories holding recipes the query needs beyond Spack's builtin, relative to the package directory, each a top-level _ directory of the repository."
     },
     "install_channels": {
       "type": "array",
@@ -62,6 +62,7 @@
       "additionalProperties": false,
       "if": { "required": ["role"], "properties": { "role": { "not": { "const": "snapshots" } } } },
       "else": { "required": ["reader"] },
+      "dependentRequired": { "first": ["every"] },
       "properties": {
         "name": { "type": "string", "pattern": "^[a-z0-9][a-z0-9_.-]{0,63}$" },
         "role": {
@@ -76,7 +77,18 @@
         "reader": { "type": "string" },
         "reader_properties": { "type": "object" },
         "expected_steps": { "$ref": "#/$defs/value" },
-        "follow": { "type": "object" },
+        "every": {
+          "$ref": "#/$defs/value",
+          "description": "Snapshots only: the progress steps per frame, for example {param: dump_interval}, when progress counts the program's own steps rather than this output's frames. Frames are written at step first and each every steps after it, so after step s the output holds (s - first) // every + 1 frames, and none before first. Required on every snapshots output when progress names no output, except one followed by mtime."
+        },
+        "first": {
+          "$ref": "#/$defs/value",
+          "description": "With every: the step of the first frame, default 0. openEMS, LAMMPS, GROMACS, WarpX and WRF write one at step 0. Xcompact3d writes its first snapshot at itime = ioutput, so its first is {param: ioutput}."
+        },
+        "follow": {
+          "type": "object",
+          "description": "How a viewer follows the output (the view descriptor's follow). With signal mtime, such as a CSV of a value per reported timestep, the viewer rereads the whole file on each change and its rows come from the file, so the output has no frame count: no every, no expected_steps, and progress can't name it."
+        },
         "time": { "type": "object" },
         "display": { "type": "object" },
         "geometry": {
@@ -233,7 +245,7 @@
           "default": "after-write",
           "description": "Whether the step line is printed before or after the step reaches the output. With 'before-write', step k means k-1 steps are readable."
         },
-        "output":  { "type": "string", "description": "The output each step record points at." },
+        "output":  { "type": "string", "description": "The snapshots output whose frames the steps are; each step record then carries its view. Without it, the steps are the program's own (timesteps, iterations), the records name no output, and each snapshots output says with every how many steps make one of its frames." },
         "total": { "$ref": "#/$defs/value" },
         "done_pattern": { "type": "string" },
         "ready_pattern": { "type": "string", "description": "For a service: regex for the line that says the port is open." }
@@ -353,7 +365,7 @@
         "not": { "required": ["service"] },
         "properties": {
           "outputs": { "minItems": 1 },
-          "progress": { "required": ["step_pattern", "output", "total"] }
+          "progress": { "required": ["step_pattern", "total"] }
         }
       }
     }

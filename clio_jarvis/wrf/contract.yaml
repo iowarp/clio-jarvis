@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: wrf
 title: WRF
-version: 0.1.2
+version: 0.1.4
 kind: application
 summary: >-
   WRF ARW 4.6 on a real-data case (em_real, dmpar). case_dir holds what
@@ -25,12 +25,6 @@ summary: >-
   nothing passes through the person's computer. The reference output
   wrfout_d01_2019-11-27_00:00:00.gnu with diffwrf.py checks a full 12 h run.
   Keep case data outside the relay home, which a site clean deletes.
-install:
-  method: spack
-  # MPI stays the mpi virtual, so the site's MPI and any site WRF are reused.
-  query: wrf@4.6.1 build_type=dmpar compile_type=em_real
-  repos: []
-
 parameters:
   required: [nprocs, case_dir, run_minutes, history_interval]
   properties:
@@ -96,7 +90,7 @@ outputs:
     path_kind: glob
     format: netcdf
     reader: NetCDFReader
-    expected_steps: {div: [run_minutes, history_interval]}
+    expected_steps: {add: [{div: [run_minutes, history_interval]}, 1]}
     follow: {signal: file-count, poll_seconds: 10}
     time: {unit: simulated minutes, step_interval: {param: history_interval}}
     display:
@@ -124,11 +118,11 @@ outputs:
 
 progress:
   unit: step
-  # The package prints "clio-wrf history N of M <file>" after history file N is written.
+  # The package prints "clio-wrf history N of M <file>" once N history files are written (1 at the start time).
   step_pattern: '^clio-wrf history (?P<step>\d+) of \d+'
   announces: after-write
   output: history
-  total: {div: [run_minutes, history_interval]}
+  total: {add: [{div: [run_minutes, history_interval]}, 1]}
   done_pattern: SUCCESS COMPLETE WRF
 
 provenance:

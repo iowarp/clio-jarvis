@@ -29,7 +29,7 @@ from jarvis_cd.artifacts.schema import (
 from jarvis_cd.progress import LineBuffer, ProgressObservation, ProgressState
 
 from .files import fresh_size
-from .spec import VIEW_ROLE, Contract, evaluate, is_view, load_contract
+from .spec import VIEW_ROLE, Contract, evaluate, is_reread, is_view, load_contract
 
 STEP_SCHEMA = "clio.step.v1"
 SERVICE_READY_SCHEMA = "clio.service-ready.v1"
@@ -75,7 +75,7 @@ def _number(text: str) -> int | float | str:
 
 
 def _contract_for(pkg_dir: Path, package: Mapping[str, Any]) -> Contract | None:
-    contract = load_contract(pkg_dir)
+    contract = load_contract(pkg_dir, check=False)
     if package.get("pkg_type") != contract.pkg_type:
         return None
     return contract
@@ -150,6 +150,8 @@ class _Shared:
         self.unit = progress["unit"]
         self.announces = progress.get("announces", "after-write")
         self.total = _positive_int(evaluate(progress.get("total"), self.config))
+        # An application counts steps; they are an output's frames only when progress names it.
+        self.steps = contract.kind != "service"
         self.output = contract.output(progress["output"]) if "output" in progress else None
         self.growing_view = self.view(growing=True) if self.output else None
 
@@ -162,7 +164,7 @@ class _Shared:
 
 
 class ContractProgressAdapter:
-    """RL40 progress: one record for each written step, with the output's view descriptor."""
+    """RL40 progress: one record for each step, with the output's view descriptor when steps are its frames."""
 
     def __init__(self, contract: Contract, config: Mapping[str, Any]) -> None:
         self.shared = _Shared(contract, config)
@@ -216,24 +218,22 @@ class ContractProgressAdapter:
         total = shared.total
         if total is not None and event.step > total:
             return None
-        record: dict[str, Any] = {
-            "schema": STEP_SCHEMA,
-            "output": shared.output["name"],
-            "step": event.step,
-            "visible_steps": shared.visible(event.step),
-            "fields": event.fields,
-            "view": shared.growing_view,
-        }
+        record: dict[str, Any] = {"schema": STEP_SCHEMA, "step": event.step, "fields": event.fields}
         if total is not None:
             record["expected_steps"] = total
         of_total = f" of {total}" if total is not None else ""
+        message = f"{self.package} reached {shared.unit} {event.step}{of_total}"
+        if shared.output is not None:
+            record.update(output=shared.output["name"], visible_steps=shared.visible(event.step),
+                          view=shared.growing_view)
+            message = f"{self.package} wrote {shared.unit} {event.step}{of_total} to {shared.output['name']}"
         return ProgressObservation(
             label="simulation",
             state=ProgressState.RUNNING,
             current=float(event.step),
             total=float(total) if total is not None else None,
             unit=shared.unit,
-            message=f"{self.package} wrote {shared.unit} {event.step}{of_total} to {shared.output['name']}",
+            message=message,
             metadata={"clio": record},
         )
 
@@ -260,15 +260,12 @@ class ContractProgressAdapter:
         self.terminal = True
         shared = self.shared
         metadata: dict[str, Any] = {"completion_signal": signal}
-        if shared.output is not None:
+        if shared.steps:
             last = self.reader.last_step
-            metadata["clio"] = {
-                "schema": STEP_SCHEMA,
-                "output": shared.output["name"],
-                "step": last,
-                "visible_steps": last,
-                "view": shared.view(growing=False),
-            }
+            metadata["clio"] = {"schema": STEP_SCHEMA, "step": last}
+            if shared.output is not None:
+                metadata["clio"].update(output=shared.output["name"], visible_steps=last,
+                                        view=shared.view(growing=False))
             current = float(last)
             total = float(shared.total) if shared.total is not None else None
             if total is not None and current > total:
@@ -292,10 +289,10 @@ class ContractProgressAdapter:
     def _failed(self, return_code: int) -> ProgressObservation:
         self.terminal = True
         shared = self.shared
-        total = float(shared.total) if shared.total is not None and shared.output else None
+        total = float(shared.total) if shared.total is not None and shared.steps else None
         current = float(min(self.reader.last_step, shared.total or self.reader.last_step)) if total else None
         return ProgressObservation(
-            label="simulation" if shared.output else "service",
+            label="simulation" if shared.steps else "service",
             state=ProgressState.FAILED,
             current=current,
             total=total,
@@ -322,9 +319,11 @@ def _tree_size(path: Path) -> int:
 class ContractArtifactAdapter:
     """RL40 outputs as jarvis-cd artifacts.
 
-    Snapshots outputs carry their view descriptor and grow with each step.
-    Statistics, restart and result outputs are reported once, when the run
-    ends, if the run wrote them.
+    Snapshots outputs carry their view descriptor and grow with each step
+    line: the steps are their frames, or with every, they hold one frame at
+    step first (default 0) and one each every steps after it. One followed by
+    mtime is read whole and has no frame count. Statistics, restart and result
+    outputs are reported once, when the run ends, if the run wrote them.
     """
 
     def __init__(self, contract: Contract, config: Mapping[str, Any]) -> None:
@@ -333,6 +332,14 @@ class ContractArtifactAdapter:
         self.outputs = list(contract.data["outputs"])
         self.views = [output for output in self.outputs if is_view(output)]
         self.others = [output for output in self.outputs if not is_view(output)]
+        self.frames = {
+            output["name"]: (
+                _positive_int(evaluate(output.get("every"), self.shared.config)),
+                evaluate(output.get("first"), self.shared.config) or 0,
+            )
+            for output in self.views
+            if not is_reread(output)
+        }
         self.ids = {output["name"]: new_artifact_id() for output in self.outputs}
         self.state: dict[str, ArtifactState] = {}
         self.terminal = False
@@ -387,12 +394,24 @@ class ContractArtifactAdapter:
                 continue
             visible = self.shared.visible(event.step)
             for output in self.views:
-                state = ArtifactState.AVAILABLE if visible >= 1 else ArtifactState.PRODUCING
+                # With every, frames are written at step first and each every steps after it.
+                # An output followed by mtime is read whole: no frames, available once it exists.
+                if output["name"] not in self.frames:
+                    frames = None
+                    written = _exists(self._path(output), output["path_kind"])
+                else:
+                    every, first = self.frames[output["name"]]
+                    if every is None:
+                        frames = visible
+                    else:
+                        frames = 0 if visible < first else (visible - first) // every + 1
+                    written = frames >= 1
+                state = ArtifactState.AVAILABLE if written else ArtifactState.PRODUCING
                 if self.state.get(output["name"]) is ArtifactState.AVAILABLE:
                     state = ArtifactState.AVAILABLE
                 self.state[output["name"]] = state
                 observations.append(
-                    self._observation(output, state, growing=True, step=event.step, visible=visible)
+                    self._observation(output, state, growing=True, step=event.step, visible=frames)
                 )
         return observations
 
@@ -421,6 +440,7 @@ class ContractArtifactAdapter:
             location = record["path"]
         if step is not None:
             record["step"] = step
+        if visible is not None:
             record["visible_steps"] = visible
         if return_code is not None:
             record["return_code"] = return_code
