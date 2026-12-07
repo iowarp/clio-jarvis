@@ -179,7 +179,15 @@ class Pvserver(Service):
                 "type": int,
                 "default": 180,
             },
-            {"name": "start_timeout", "msg": "Seconds to wait for the port to open", "type": int, "default": 120},
+            {
+                "name": "start_timeout",
+                "msg": (
+                    "Stall window in seconds for the start: it fails only after this long with no output, "
+                    "CPU time, I/O or page loading from pvserver, however long a slow start takes"
+                ),
+                "type": int,
+                "default": 120,
+            },
             {
                 "name": "state_dir",
                 "msg": "Directory for the ready and stop records and the log; empty means {shared_dir}/pvserver",
@@ -227,6 +235,36 @@ class Pvserver(Service):
             return "\n".join(self._state(LOG_FILE).read_text(encoding="utf-8").splitlines()[-lines:])
         except OSError:
             return ""
+
+    def _end_failure(self, code: int | None) -> str:
+        """Why a supervisor that served ended badly: the stop record's reason, cause and the
+        server's own error line first, so a reader that keeps only the start still has them."""
+        record = self._read_json(STOP_FILE) or {}
+        cause = record.get("cause") or {}
+        crashes = record.get("crashes") or []
+        head = f"pvserver supervisor exited with status {code}"
+        if record.get("reason"):
+            head += f": {record['reason']}"
+        if cause:
+            head += f" ({cause.get('code')}: {cause.get('message')})"
+        if crashes:
+            head += f"; {len(crashes)} crash(es), last {crashes[-1].get('how')}"
+        errors = [line for crash in crashes for line in crash.get("errors") or []] + list(cause.get("errors") or [])
+        lines = [head]
+        if errors:
+            lines.append(f"ParaView said: {errors[0]}")
+            if errors[-1] != errors[0]:
+                lines.append(f"last error: {errors[-1]}")
+        watch = cause.get("start_watch")
+        if watch:
+            lines.append(
+                f"start watch: waited {watch.get('waited_s')}s, idle {watch.get('idle_s')}s "
+                f"(window {watch.get('window_s')}s); activity {json.dumps(watch.get('activity'), sort_keys=True)}"
+            )
+        if record:
+            lines.append(f"stop record: {self._state(STOP_FILE)}")
+        lines.append(f"log tail:\n{self._log_tail()}")
+        return "\n".join(lines)
 
     # -- lifecycle -------------------------------------------------------------
 
@@ -380,12 +418,13 @@ class Pvserver(Service):
             self._clio_starting = False
 
     def _supervisor_start_timeout(self) -> int:
-        """The supervisor's start timeout: early enough that its typed failure lands before JARVIS's own timer.
+        """The supervisor's stall window: shorter than JARVIS's, so its typed failure lands first.
 
-        jarvis-cd waits ``start_timeout`` for a background start, from when the
-        start thread begins. The supervisor gives up sooner, by the stop grace
-        and a margin, so start() raises the cause rather than JARVIS's generic
-        timeout.
+        jarvis-cd watches a background start with ``start_timeout`` as a stall
+        window over the start thread and the processes it started (the
+        supervisor and pvserver among them). The supervisor uses the same kind
+        of window, shorter by the stop grace and a margin, so start() raises
+        the typed cause rather than JARVIS's generic stall.
         """
         timeout = int(self.config["start_timeout"])
         return max(min(timeout, 10), timeout - self._grace() - 30)
@@ -397,11 +436,19 @@ class Pvserver(Service):
         lines = []
         if cause:
             lines.append(f"pvserver did not start: {cause.get('code')}: {cause.get('message')}")
+            if cause.get("errors"):
+                lines.append(f"ParaView said: {cause['errors'][0]}")
             hosts = cause.get("hosts") or []
             lines.append(
                 f"ranks {cause.get('nprocs')} on {','.join(hosts) or 'this node'}; "
-                f"start timeout {cause.get('start_timeout')}s"
+                f"start window {cause.get('start_timeout')}s"
             )
+            watch = cause.get("start_watch")
+            if watch:
+                lines.append(
+                    f"start watch: waited {watch.get('waited_s')}s, idle {watch.get('idle_s')}s; "
+                    f"activity {json.dumps(watch.get('activity'), sort_keys=True)}"
+                )
             if cause.get("seen"):
                 lines.append(f"first failure line: {cause['seen'].get('line')}")
             lines.append(f"launch network: {json.dumps(cause.get('launch_network'), sort_keys=True, default=str)}")
@@ -421,8 +468,13 @@ class Pvserver(Service):
         return "\n".join(lines)
 
     def _await_ready(self) -> None:
+        """Wait for the ready record while the supervisor lives: it alone decides a start failed.
+
+        The supervisor's start window is a stall window (no output, CPU time,
+        I/O or page loading for that long), so a start that is slow but moving
+        is not cut short here by a fixed deadline.
+        """
         config = self.config
-        deadline = time.monotonic() + self._supervisor_start_timeout() + self._grace() + 15
         while True:
             if self._read_json(READY_FILE) is not None:
                 self._clio_starting = False
@@ -435,10 +487,10 @@ class Pvserver(Service):
                     finally:
                         self._clio_holding = False
                     if code not in (0, None):
-                        raise RuntimeError(f"pvserver supervisor exited with status {code}; log tail:\n{self._log_tail()}")
+                        raise RuntimeError(self._end_failure(code))
                 return
             process = self._clio_service_exec.processes.get(HOST)
-            if process is None or process.poll() is not None or time.monotonic() > deadline:
+            if process is None or process.poll() is not None:
                 break
             time.sleep(0.2)
         self._terminate(signal.SIGTERM)
@@ -630,7 +682,7 @@ class Pvserver(Service):
         if self._clio_service_exec is not None and not self._clio_holding:
             code = self._finish()
             if code not in (0, None):
-                raise RuntimeError(f"pvserver supervisor exited with status {code}")
+                raise RuntimeError(self._end_failure(code))
             return
         # The holding start (or another process) waits for the supervisor; wait
         # for its stop record, within jarvis-cd's stop timeout.
