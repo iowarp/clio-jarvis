@@ -52,11 +52,25 @@ SIGINT during the linger stops the server at once. The ready record says
 says how long it lasted and how it ended.
 
 A server that never listens fails typed: the stop record's ``cause`` names why
-(start_timeout, exited_before_ready, stopped_before_ready, or a known launcher
-failure such as mpi_wireup_failed) with the last output lines, the hosts and
-the launch's network selection, and the service runtime says failed. A known
-launcher failure stops the server FAIL_FAST_SECONDS after it shows rather
-than at the start timeout, so a hung launch does not hold the allocation.
+(start_stalled, exited_before_ready, stopped_before_ready, or a known launcher
+failure such as mpi_wireup_failed) with the last output lines, the server's
+own error lines (``errors``), the hosts and the launch's network selection,
+and the service runtime says failed. ``--start-timeout`` is a stall window,
+as JARVIS's own start watch uses: a start goes on while pvserver's process
+tree shows output, CPU time, I/O or major page faults (libraries mapped in
+from a busy shared filesystem), with a "still starting" line every
+PROGRESS_SECONDS, and fails only after that many seconds with none of them.
+Without ``/proc`` only output counts (cause start_timeout). A known launcher
+failure stops the server FAIL_FAST_SECONDS after it shows rather than at the
+start window, so a hung launch does not hold the allocation.
+
+A restart that does not come up is tried again, RESTART_ATTEMPTS starts in
+all with a short wait between them, each failed one reported as degraded with
+its cause; only then does the service end (failed-to-restart). The server's
+error lines (ParaView's ``ERR|`` and ``ERROR`` lines, a reader library's
+exception) are kept apart from the output tail, so a backtrace after them
+cannot push them out: a crash record and the degraded and failed runtime
+messages carry the first of them as "ParaView said: ...".
 
 When JARVIS bound a service runtime (``--descriptor`` is given), it also
 reports the service through jarvis-cd's ServiceRuntimeReporter: starting once
@@ -134,6 +148,133 @@ def listening(port: int) -> bool | None:
             if len(parts) > 3 and parts[3] == "0A" and int(parts[1].rsplit(":", 1)[1], 16) == port:
                 return True
     return False if seen_table else None
+
+
+#: Seconds between "still starting" lines while a start is watched.
+PROGRESS_SECONDS = 60
+#: Seconds between /proc samples of a starting server.
+SAMPLE_SECONDS = 2.0
+#: Starts a restart gets before the service gives up, and the waits between them.
+RESTART_ATTEMPTS = 3
+RESTART_BACKOFF_SECONDS = (5, 15)
+
+
+def process_tree(root_pid: int) -> list[int]:
+    """``root_pid`` and its live descendants (from ``/proc``)."""
+    children: dict[int, list[int]] = {}
+    try:
+        entries = os.listdir("/proc")
+    except OSError:
+        return [root_pid]
+    for entry in entries:
+        if not entry.isdigit():
+            continue
+        try:
+            with open(f"/proc/{entry}/stat", "rb") as stream:
+                fields = stream.read().rsplit(b")", 1)[1].split()
+        except (OSError, IndexError):
+            continue
+        children.setdefault(int(fields[1]), []).append(int(entry))
+    tree, pending = [], [root_pid]
+    while pending:
+        pid = pending.pop()
+        tree.append(pid)
+        pending.extend(children.get(pid, ()))
+    return tree
+
+
+def tree_activity(root_pid: int) -> dict | None:
+    """CPU ticks, I/O bytes and major page faults of a process tree; None without ``/proc``.
+
+    Major faults count the pages a process maps in from storage, so a server
+    loading its libraries from a slow shared filesystem shows progress even
+    when it reads little through ``read()``.
+    """
+    if not os.path.isdir("/proc/self"):
+        return None
+    cpu = io_bytes = faults = 0
+    pids = process_tree(root_pid)
+    for pid in pids:
+        try:
+            with open(f"/proc/{pid}/stat", "rb") as stream:
+                fields = stream.read().rsplit(b")", 1)[1].split()
+            faults += int(fields[9]) + int(fields[10])
+            cpu += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+        except (OSError, IndexError, ValueError):
+            pass
+        try:
+            with open(f"/proc/{pid}/io", "rb") as stream:
+                for line in stream:
+                    if line.startswith((b"rchar:", b"wchar:")):
+                        io_bytes += int(line.split()[1])
+        except (OSError, IndexError, ValueError):
+            pass
+    return {"cpu_ticks": cpu, "io_bytes": io_bytes, "major_faults": faults, "processes": len(pids)}
+
+
+class StartWatch:
+    """Whether a starting server still makes progress, as JARVIS judges a start.
+
+    Progress is an output line, or CPU time, I/O or a major page fault
+    anywhere in the server's process tree. ``start_timeout`` is the stall
+    window: a start fails only after that long with none of them, however
+    long the start itself takes (libraries loading over a busy shared
+    filesystem take minutes). Without ``/proc`` (macOS, Windows) only output
+    counts, so the window runs from the last output line.
+    """
+
+    def __init__(self, pid: int, window: float) -> None:
+        self.pid = pid
+        self.window = window
+        self.started = self.last_progress = self.sampled = time.monotonic()
+        self.activity = tree_activity(pid)
+        self.watched = self.activity is not None
+
+    def idle(self, output_at: float | None) -> float:
+        """Seconds since the last progress."""
+        now = time.monotonic()
+        if output_at is not None and output_at > self.last_progress:
+            self.last_progress = output_at
+        if self.watched and now - self.sampled >= SAMPLE_SECONDS:
+            self.sampled = now
+            current = tree_activity(self.pid)
+            if current is not None:
+                if self.activity is None or any(
+                    current[key] != self.activity[key] for key in ("cpu_ticks", "io_bytes", "major_faults")
+                ):
+                    self.last_progress = now
+                self.activity = current
+        return now - self.last_progress
+
+    def describe(self) -> str:
+        now = time.monotonic()
+        text = f"waited {int(now - self.started)}s, last progress {int(now - self.last_progress)}s ago"
+        if self.activity is not None:
+            text += (
+                f"; {self.activity['processes']} process(es), cpu {self.activity['cpu_ticks']} ticks, "
+                f"io {self.activity['io_bytes']} bytes, {self.activity['major_faults']} major faults"
+            )
+        return text
+
+    def record(self) -> dict:
+        now = time.monotonic()
+        return {
+            "waited_s": int(now - self.started),
+            "idle_s": int(now - self.last_progress),
+            "window_s": self.window,
+            "watched": self.watched,
+            "activity": self.activity,
+        }
+
+
+#: Output that is the server's own error, kept apart from the tail so a
+#: backtrace after it cannot push it out of a crash record. Matched case-sensitively.
+ERROR_PATTERN = re.compile(r"( ERR\| |\bERROR\b|\bEXCEPTION\b|\bError:|\berror:)")
+
+
+def error_line(line: str) -> bool:
+    """True for a line in which the server (ParaView, VTK, a reader library) names an error."""
+    return bool(ERROR_PATTERN.search(line))
 
 
 #: Seconds a linger keeps clear of the job's end, beyond the stop grace.
@@ -219,6 +360,10 @@ FAIL_FAST_SECONDS = 60
 #: What a stop record says each cause means.
 CAUSE_MESSAGES = {
     "start_timeout": "rank 0 did not listen within the start timeout",
+    "start_stalled": (
+        "rank 0 did not listen, and the server showed no output, CPU time, I/O or page loading "
+        "for the whole start window"
+    ),
     "exited_before_ready": "pvserver exited before rank 0 listened",
     "stopped_before_ready": "the server was stopped before rank 0 listened",
     "mpi_wireup_failed": "the MPI ranks could not connect to each other",
@@ -664,6 +809,10 @@ class Supervisor:
         self.client_seen = threading.Event()
         self.wake = threading.Event()
         self.recent: deque[str] = deque(maxlen=40)
+        self.errors: deque[str] = deque(maxlen=20)
+        self.log = None
+        self.output_at: float | None = None
+        self.start_watch: StartWatch | None = None
         self.failure: tuple[str, str, float] | None = None
         self.cause: dict | None = None
         self.transport = TransportNotes()
@@ -732,6 +881,9 @@ class Supervisor:
                 continue
             if text.strip():
                 self.recent.append(text)
+                self.output_at = time.monotonic()
+                if error_line(text):
+                    self.errors.append(text.strip())
             if "Accepting connection" in line:
                 self.accepting.set()
             if "Client connected" in line:
@@ -751,6 +903,8 @@ class Supervisor:
         log.flush()
         self.accepting.clear()
         self.client_seen.clear()
+        self.errors.clear()
+        self.output_at = None
         server = subprocess.Popen(
             command,
             shell=isinstance(command, str),
@@ -766,9 +920,16 @@ class Supervisor:
         reader.start()
         return server, reader
 
-    def wait_listening(self, server: subprocess.Popen, port: int) -> str | None:
-        """None once rank 0 listens, else why it did not: a signal, an exit, a known failure or the timeout."""
-        deadline = time.monotonic() + self.args.start_timeout
+    def wait_listening(self, server: subprocess.Popen, port: int, report=None) -> str | None:
+        """None once rank 0 listens, else why it did not: a signal, an exit, a known failure or a stall.
+
+        ``start_timeout`` is a stall window (:class:`StartWatch`), not a limit
+        on the start: a server still loading keeps its start, with a "still
+        starting" line every PROGRESS_SECONDS in the log, the output and
+        ``report`` (the service runtime's starting message).
+        """
+        watch = self.start_watch = StartWatch(server.pid, self.args.start_timeout)
+        last_said = watch.started
         while True:
             state = listening(port)
             if state or (state is None and self.accepting.is_set()):
@@ -779,8 +940,17 @@ class Supervisor:
                 return self.failure[0] if self.failure else "exited_before_ready"
             if self.failure is not None and time.monotonic() > self.failure[2] + FAIL_FAST_SECONDS:
                 return self.failure[0]
-            if time.monotonic() >= deadline:
-                return "start_timeout"
+            if watch.idle(self.output_at) >= self.args.start_timeout:
+                return "start_stalled" if watch.watched else "start_timeout"
+            if time.monotonic() - last_said >= PROGRESS_SECONDS:
+                last_said = time.monotonic()
+                note = f"pvserver still starting: {watch.describe()}"
+                if self.log is not None:
+                    self.log.write(f"# {now()} {note}\n")
+                    self.log.flush()
+                self.say(f"clio-pvserver starting {note}")
+                if report is not None:
+                    report("starting", note)
             self.wake.wait(0.2)
             self.wake.clear()
 
@@ -798,6 +968,10 @@ class Supervisor:
             "launch_network": applied or None,
             "evidence": list(self.recent)[-12:],
         }
+        if self.errors:
+            record["errors"] = list(self.errors)[-8:]
+        if self.start_watch is not None and cause in ("start_stalled", "start_timeout"):
+            record["start_watch"] = self.start_watch.record()
         advisories = launch.get("advisories") or []
         if advisories:
             record["advisories"] = advisories
@@ -838,6 +1012,7 @@ class Supervisor:
         started = now()
         clock = time.monotonic()
         log = open(self.state_dir / LOG_FILE, "a", encoding="utf-8")
+        self.log = log
         host = socket.gethostname()
         try:
             front = self.front = Front(args.port, self.wake, replace=bool(args.persist))
@@ -866,7 +1041,7 @@ class Supervisor:
         restarts = 0
         crashes: list[dict] = []
         if self.stop_reason is None:
-            why = self.wait_listening(server, server_port)
+            why = self.wait_listening(server, server_port, runtime)
             if why is None:
                 ready_at = now()
                 front.open()
@@ -986,9 +1161,10 @@ class Supervisor:
                     crash = self.crash_note(code)
                     crashes.append(crash)
                     self.reap(server, server_port)
+                    said = f"; ParaView said: {crash['errors'][0]}" if crash.get("errors") else ""
                     runtime(
                         "degraded",
-                        f"pvserver crashed ({crash['how']}); restarting on port {port} "
+                        f"pvserver crashed ({crash['how']}){said}; restarting on port {port} "
                         f"(crash restart {len(crashes)} of {args.crash_restarts})",
                     )
                     self.say(f"clio-pvserver crashed {crash['how'].replace(' ', '_')} restarting crashes={len(crashes)}")
@@ -997,8 +1173,7 @@ class Supervisor:
                         crashes.append(self.crash_note(code))
                     self.stop_reason = "server-exited"
                     break
-                server, reader = self.launch(server_port, log)
-                why = self.wait_listening(server, server_port)
+                server, reader, why = self.restart(server_port, port, log, runtime)
                 if why is not None:
                     if why != "stopped_before_ready":
                         self.stop_reason = self.stop_reason or "failed-to-restart"
@@ -1026,12 +1201,14 @@ class Supervisor:
         server_code = self.stop_server(server)
         reader.join(timeout=5)
         code = self.exit_code(server_code)
-        if ready_at is None or self.cause is not None:
+        if ready_at is None:
             cause = self.cause or self.diagnosis(
                 "report_failed" if self.stop_reason == "report-failed" else "stopped_before_ready"
             )
             self.cause = cause
             runtime("failed", f"pvserver at {endpoint} never served: {cause['code']}: {cause['message']}")
+        elif self.cause is not None:
+            runtime("failed", self.ended_text(endpoint, ready_at, crashes))
         elif code == 0:
             lingered = (
                 f" after lingering {self.linger['seconds']} s past the pipeline's steps"
@@ -1040,8 +1217,58 @@ class Supervisor:
             )
             runtime("stopped", f"pvserver at {endpoint} stopped ({self.stop_reason}){lingered}")
         else:
-            runtime("failed", f"pvserver at {endpoint} ended: {self.stop_reason}, server exit code {server_code}")
+            runtime("failed", self.ended_text(endpoint, ready_at, crashes, server_code))
         return self.finish(log, port, started, ready_at, restarts, server_code, crashes)
+
+    def restart(self, server_port: int, port: int, log, runtime) -> tuple[subprocess.Popen, threading.Thread, str | None]:
+        """Start pvserver again behind the front, up to RESTART_ATTEMPTS times.
+
+        A restart that does not come up (a stall, an exit) is not the end of a
+        service the person asked to keep: the supervisor clears what is left
+        of it, says so as degraded with the cause, waits a little and starts
+        it again. Only a start that fails on every attempt ends the service.
+        """
+        attempt = 1
+        while True:
+            server, reader = self.launch(server_port, log)
+            why = self.wait_listening(server, server_port, lambda _state, text: runtime("degraded", text))
+            if why is None or why == "stopped_before_ready" or attempt >= RESTART_ATTEMPTS:
+                return server, reader, why
+            failed = self.diagnosis(why)
+            self.reap(server, server_port)
+            server.wait()
+            reader.join(timeout=5)
+            delay = RESTART_BACKOFF_SECONDS[min(attempt, len(RESTART_BACKOFF_SECONDS)) - 1]
+            said = f"; ParaView said: {failed['errors'][0]}" if failed.get("errors") else ""
+            note = (
+                f"pvserver did not come back on port {port}: {why}: {failed['message']}{said}; "
+                f"starting it again in {delay}s (attempt {attempt + 1} of {RESTART_ATTEMPTS})"
+            )
+            log.write(f"# {now()} {note}\n")
+            log.flush()
+            runtime("degraded", note)
+            self.say(f"clio-pvserver restart-failed cause={why} attempt={attempt} retry_in={delay}")
+            self.wake.wait(delay)
+            self.wake.clear()
+            if self.stop_reason is not None:
+                return server, reader, "stopped_before_ready"
+            attempt += 1
+
+    def ended_text(self, endpoint: str, ready_at: str, crashes: list[dict], server_code: int | None = None) -> str:
+        """Why a service that served ended, in the words the person and the agent read first."""
+        text = f"pvserver at {endpoint} served from {ready_at}, then ended: {self.stop_reason}"
+        if self.cause is not None:
+            text += f" ({self.cause['code']}: {self.cause['message']})"
+        elif server_code is not None:
+            text += f", server exit code {server_code}"
+        said = next((crash["errors"][0] for crash in reversed(crashes) if crash.get("errors")), None)
+        if said is None and self.cause is not None and self.cause.get("errors"):
+            said = self.cause["errors"][0]
+        if crashes:
+            text += f"; {len(crashes)} crash(es), last {crashes[-1]['how']}"
+        if said:
+            text += f"; ParaView said: {said}"
+        return text
 
     def crash_note(self, code: int) -> dict:
         """What a crashed pvserver left: its exit, when, and its last output lines."""
@@ -1054,7 +1281,10 @@ class Supervisor:
                 how = f"signal {name}"
             except ValueError:
                 pass
-        return {"code": code, "signal": name, "how": how, "at": now(), "evidence": list(self.recent)[-12:]}
+        note = {"code": code, "signal": name, "how": how, "at": now(), "evidence": list(self.recent)[-12:]}
+        if self.errors:
+            note["errors"] = list(self.errors)[-8:]
+        return note
 
     def reap(self, server: subprocess.Popen, port: int) -> None:
         """Kill what is left of a crashed server's process group (ranks on this
