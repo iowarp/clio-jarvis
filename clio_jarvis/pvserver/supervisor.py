@@ -57,10 +57,12 @@ failure such as mpi_wireup_failed) with the last output lines, the server's
 own error lines (``errors``), the hosts and the launch's network selection,
 and the service runtime says failed. ``--start-timeout`` is a stall window,
 as JARVIS's own start watch uses: a start goes on while pvserver's process
-tree shows output, CPU time, I/O or major page faults (libraries mapped in
-from a busy shared filesystem), with a "still starting" line every
+tree shows output, CPU time, I/O or page faults (libraries mapped in from a
+busy shared filesystem), with a "still starting" line every
 PROGRESS_SECONDS, and fails only after that many seconds with none of them.
-Without ``/proc`` only output counts (cause start_timeout). A known launcher
+The tree is read the same way on Linux, macOS and Windows, through psutil,
+with ``/proc`` as Linux's fallback; only where neither is there does output
+alone count (cause start_timeout). A known launcher
 failure stops the server FAIL_FAST_SECONDS after it shows rather than at the
 start window, so a hung launch does not hold the allocation.
 
@@ -87,9 +89,9 @@ rank environment are JARVIS's. The supervisor only puts the chosen port in
 place of PORT_PLACEHOLDER and runs it. The package orders the hosts with this
 node first, so rank 0 listens where the supervisor checks.
 
-Without a service runtime only the standard library is used, so any Python
-3.9+ can run it; with one, jarvis_cd is imported (the supervisor runs under
-JARVIS's Python).
+Without a service runtime only the standard library is needed (psutil, where
+it is installed, reads the process tree), so any Python 3.9+ can run it; with
+one, jarvis_cd is imported (the supervisor runs under JARVIS's Python).
 """
 
 from __future__ import annotations
@@ -107,6 +109,11 @@ import time
 from collections import deque
 from datetime import datetime, timezone
 from pathlib import Path
+
+try:
+    import psutil
+except ImportError:  # JARVIS's Python has it; a bare Python falls back to /proc
+    psutil = None
 
 READY_FILE = "pvserver-ready.json"
 STOP_FILE = "pvserver-stop.json"
@@ -152,15 +159,24 @@ def listening(port: int) -> bool | None:
 
 #: Seconds between "still starting" lines while a start is watched.
 PROGRESS_SECONDS = 60
-#: Seconds between /proc samples of a starting server.
+#: Seconds between process-tree samples of a starting server.
 SAMPLE_SECONDS = 2.0
+#: CPU time is counted in ticks of 1/TICKS_PER_SECOND s, /proc's usual USER_HZ.
+TICKS_PER_SECOND = 100
+#: Counters of a server's process tree, any change of which is progress.
+ACTIVITY_KEYS = ("cpu_ticks", "io_bytes", "page_faults")
 #: Starts a restart gets before the service gives up, and the waits between them.
 RESTART_ATTEMPTS = 3
 RESTART_BACKOFF_SECONDS = (5, 15)
 
 
 def process_tree(root_pid: int) -> list[int]:
-    """``root_pid`` and its live descendants (from ``/proc``)."""
+    """``root_pid`` and its live descendants (psutil on any OS, else ``/proc``)."""
+    if psutil is not None:
+        try:
+            return [root_pid] + [child.pid for child in psutil.Process(root_pid).children(recursive=True)]
+        except psutil.Error:
+            return [root_pid]
     children: dict[int, list[int]] = {}
     try:
         entries = os.listdir("/proc")
@@ -183,44 +199,96 @@ def process_tree(root_pid: int) -> list[int]:
     return tree
 
 
-def tree_activity(root_pid: int) -> dict | None:
-    """CPU ticks, I/O bytes and major page faults of a process tree; None without ``/proc``.
+def _proc_activity(pid: int) -> tuple[int, int, int]:
+    """CPU ticks, I/O bytes and major faults of one process, from ``/proc``."""
+    cpu = io_bytes = faults = 0
+    try:
+        with open(f"/proc/{pid}/stat", "rb") as stream:
+            fields = stream.read().rsplit(b")", 1)[1].split()
+        faults += int(fields[9]) + int(fields[10])
+        cpu += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
+    except (OSError, IndexError, ValueError):
+        pass
+    try:
+        with open(f"/proc/{pid}/io", "rb") as stream:
+            for line in stream:
+                if line.startswith((b"rchar:", b"wchar:")):
+                    io_bytes += int(line.split()[1])
+    except (OSError, IndexError, ValueError):
+        pass
+    return cpu, io_bytes, faults
 
-    Major faults count the pages a process maps in from storage, so a server
-    loading its libraries from a slow shared filesystem shows progress even
-    when it reads little through ``read()``.
+
+def _psutil_activity(pid: int) -> tuple[int, int, int]:
+    """CPU ticks, I/O bytes and page faults of one process, through psutil."""
+    if psutil is None:
+        return _proc_activity(pid)
+    cpu = io_bytes = faults = 0
+    try:
+        process = psutil.Process(pid)
+        with process.oneshot():
+            times = process.cpu_times()
+            seconds = times.user + times.system + getattr(times, "children_user", 0.0) + getattr(times, "children_system", 0.0)
+            cpu = round(seconds * TICKS_PER_SECOND)
+            reader = getattr(process, "io_counters", None)  # not on macOS
+            try:
+                counters = reader() if reader is not None else None
+            except (psutil.Error, OSError, NotImplementedError):
+                counters = None
+            if counters is not None and hasattr(counters, "read_chars"):  # Linux: rchar/wchar
+                io_bytes = counters.read_chars + counters.write_chars
+            elif counters is not None:
+                io_bytes = counters.read_bytes + counters.write_bytes + getattr(counters, "other_bytes", 0)
+            memory = process.memory_info()
+            # Windows counts every page fault, macOS its pfaults; Linux keeps faults in /proc
+            faults = int(getattr(memory, "num_page_faults", 0) or getattr(memory, "pfaults", 0))
+    except psutil.Error:
+        pass
+    if not faults and os.path.isdir(f"/proc/{pid}"):
+        faults = _proc_activity(pid)[2]
+    return cpu, io_bytes, faults
+
+
+def activity_source() -> str | None:
+    """How process activity is read: "psutil" (any OS), "proc" (Linux without psutil), or None."""
+    if psutil is not None:
+        return "psutil"
+    return "proc" if os.path.isdir("/proc/self") else None
+
+
+def tree_activity(root_pid: int) -> dict | None:
+    """CPU ticks, I/O bytes and page faults of a process tree; None when none can be read.
+
+    Page faults count the pages a process maps in, so a server loading its
+    libraries from a slow shared filesystem shows progress even when it
+    reads little through ``read()``. Linux counts major faults, Windows and
+    macOS all faults; macOS has no I/O counters.
     """
-    if not os.path.isdir("/proc/self"):
+    source = activity_source()
+    if source is None:
         return None
+    read = _psutil_activity if source == "psutil" else _proc_activity
     cpu = io_bytes = faults = 0
     pids = process_tree(root_pid)
     for pid in pids:
-        try:
-            with open(f"/proc/{pid}/stat", "rb") as stream:
-                fields = stream.read().rsplit(b")", 1)[1].split()
-            faults += int(fields[9]) + int(fields[10])
-            cpu += int(fields[11]) + int(fields[12]) + int(fields[13]) + int(fields[14])
-        except (OSError, IndexError, ValueError):
-            pass
-        try:
-            with open(f"/proc/{pid}/io", "rb") as stream:
-                for line in stream:
-                    if line.startswith((b"rchar:", b"wchar:")):
-                        io_bytes += int(line.split()[1])
-        except (OSError, IndexError, ValueError):
-            pass
-    return {"cpu_ticks": cpu, "io_bytes": io_bytes, "major_faults": faults, "processes": len(pids)}
+        pid_cpu, pid_io, pid_faults = read(pid)
+        cpu += pid_cpu
+        io_bytes += pid_io
+        faults += pid_faults
+    return {"cpu_ticks": cpu, "io_bytes": io_bytes, "page_faults": faults, "processes": len(pids), "source": source}
 
 
 class StartWatch:
     """Whether a starting server still makes progress, as JARVIS judges a start.
 
-    Progress is an output line, or CPU time, I/O or a major page fault
-    anywhere in the server's process tree. ``start_timeout`` is the stall
-    window: a start fails only after that long with none of them, however
-    long the start itself takes (libraries loading over a busy shared
-    filesystem take minutes). Without ``/proc`` (macOS, Windows) only output
-    counts, so the window runs from the last output line.
+    Progress is an output line, or CPU time, I/O or a page fault anywhere
+    in the server's process tree, read the same way on Linux, macOS and
+    Windows (:func:`tree_activity`). ``start_timeout`` is the stall window:
+    a start fails only after that long with none of them, however long the
+    start itself takes (libraries loading over a busy shared filesystem take
+    minutes). Only where no activity can be read (no psutil and no
+    ``/proc``) does output alone count, so the window runs from the last
+    output line.
     """
 
     def __init__(self, pid: int, window: float) -> None:
@@ -239,9 +307,7 @@ class StartWatch:
             self.sampled = now
             current = tree_activity(self.pid)
             if current is not None:
-                if self.activity is None or any(
-                    current[key] != self.activity[key] for key in ("cpu_ticks", "io_bytes", "major_faults")
-                ):
+                if self.activity is None or any(current[key] != self.activity[key] for key in ACTIVITY_KEYS):
                     self.last_progress = now
                 self.activity = current
         return now - self.last_progress
@@ -252,7 +318,7 @@ class StartWatch:
         if self.activity is not None:
             text += (
                 f"; {self.activity['processes']} process(es), cpu {self.activity['cpu_ticks']} ticks, "
-                f"io {self.activity['io_bytes']} bytes, {self.activity['major_faults']} major faults"
+                f"io {self.activity['io_bytes']} bytes, {self.activity['page_faults']} page faults"
             )
         return text
 
