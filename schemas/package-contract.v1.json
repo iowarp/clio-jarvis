@@ -280,6 +280,14 @@
                 "properties": {
                   "bind": { "enum": ["loopback", "any"] },
                   "connect_id": { "$ref": "#/$defs/value" },
+                  "token": {
+                    "type": "object", "additionalProperties": false, "required": ["scheme", "record"],
+                    "description": "A secret the service makes on its node and requires on every request to this port. It is protected endpoint data (relay's RL22): the service reports it only as its jarvis-cd service runtime's authority (the runtime record carries the SHA-256, jarvis-cd's owner-private store the token) and in record. It is never on a command line, in a log, or in the ready line or the ready and stop records.",
+                    "properties": {
+                      "scheme": { "const": "bearer", "description": "Sent as 'Authorization: Bearer <token>'." },
+                      "record": { "type": "string", "minLength": 1, "description": "Template of the file on the node, mode 0600, that holds the port's address and the token while the service runs, for example '{state_dir}/slicer3d-endpoint.json'." }
+                    }
+                  },
                   "note": { "type": "string" }
                 }
               }
