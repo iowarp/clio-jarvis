@@ -94,7 +94,7 @@ service:
 provenance:
   inputs: []
   upstream:
-    - name: clio-kit slicer3d engine (vendored in engine/, commit 3b3537c)
+    - name: clio-kit slicer3d engine (vendored in engine/, commit 1583a1d)
       version: "1.0.0"
       url: https://github.com/iowarp/clio-kit/tree/main/mcp-servers/slicer3d
     - name: trame-slicer

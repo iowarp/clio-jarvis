@@ -440,7 +440,7 @@ after the solver shortens it.
 
 The 3D Slicer engine that clio-kit's `slicer3d` MCP server drives, run where
 the data is. The five files in `engine/` are clio-kit's, vendored unchanged
-(slicer3d 1.0.0, commit 3b3537c; `engine/NOTICE`), and a test pins their
+(slicer3d 1.0.0, commit 1583a1d; `engine/NOTICE`), and a test pins their
 SHA-256. `jarvis ppl install` builds the engine's venv with pip from the
 pinned `install_query`; `start` runs the engine with that venv's Python.
 

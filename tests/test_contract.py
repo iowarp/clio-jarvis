@@ -965,12 +965,12 @@ def test_malformed_install_is_refused(entries, tmp_path, monkeypatch):
 
 # -- slicer3d ---------------------------------------------------------------------------
 
-#: clio-kit slicer3d 1.0.0 (commit 3b3537c), mcp-servers/slicer3d/src/slicer3d_mcp/engine/.
+#: clio-kit slicer3d 1.0.0 (commit 1583a1d), mcp-servers/slicer3d/src/slicer3d_mcp/engine/.
 SLICER3D_ENGINE_SHA256 = {
     "__init__.py": "192e778fb52b38bc90a295f76e544fcd453bad259cff1f148272189f07a34b3f",
-    "main.py": "a50f841dd2f0a832174ff1aebf06899e182a729f2b94f4ff7499f7e477103499",
+    "main.py": "d9f51b0b89d776e4f3b5c5a9bbe2b345ef1a768cc95bda72b5fe95a64eed0b56",
     "memory.py": "beaf780c57ae14fe0eb7c94c83608483515acf10a4581b5106c2bc5af1d63a3e",
-    "scene.py": "eb01218bd6dabc21cfa1f40715fcc3c4516ed86bc144ee4d9b1293eaec9b1ddb",
+    "scene.py": "f5f994152d5f4db92d1cc51b25d360d131c028f95244759801cba8af66cbbbba",
     "volume_file.py": "c9c5de450d563dab712a33650f6b08e8c0c479172943624a1a33298c6f150068",
 }
 
@@ -979,7 +979,7 @@ def test_slicer3d_engine_is_the_vendored_copy():
     """The engine files stay byte-identical to clio-kit's; see engine/NOTICE before changing a digest."""
     engine = REPO_PACKAGES_DIR / "slicer3d" / "engine"
     assert {path.name: spec.file_sha256(path) for path in engine.glob("*.py")} == SLICER3D_ENGINE_SHA256
-    assert "3b3537c" in (engine / "NOTICE").read_text(encoding="utf-8")
+    assert "1583a1d" in (engine / "NOTICE").read_text(encoding="utf-8")
 
 
 def test_slicer3d_installs_with_pip_at_the_pinned_versions():
