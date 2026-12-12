@@ -156,12 +156,14 @@ class SelfTest:
 
     # -- jarvis ----------------------------------------------------------------
 
-    def jarvis(self, *args: str, timeout: float | None = 300, log: str | None = None) -> subprocess.CompletedProcess:
+    def jarvis(
+        self, *args: str, timeout: float | None = 300, log: str | None = None, env: Mapping[str, str] | None = None
+    ) -> subprocess.CompletedProcess:
         command = jarvis_command() + list(args)
         print(f"[selftest {self.package}] $ {shlex.join(args)}", flush=True)
         result = subprocess.run(
             command,
-            env=self.env,
+            env={**self.env, **(env or {})},
             cwd=str(self.work),
             capture_output=True,
             text=True,
@@ -262,10 +264,13 @@ class SelfTest:
             )
         limit = int(self.contract.data["selftest"]["max_seconds"])
         began = time.monotonic()
-        result = self.jarvis(
-            "ppl", "run", "current", f"--execution_id={self.execution_id}", "+json",
-            timeout=limit + 120, log="jarvis-ppl-run.log",
-        )
+        if self.contract.kind == "service":
+            result = self._serve_and_stop(limit)
+        else:
+            result = self.jarvis(
+                "ppl", "run", "current", f"--execution_id={self.execution_id}", "+json",
+                timeout=limit + 120, log="jarvis-ppl-run.log",
+            )
         seconds = round(time.monotonic() - began, 1)
         report.facts["run_seconds"] = seconds
         report.check("jarvis ppl run exits 0", result.returncode == 0, f"rc {result.returncode}, {seconds} s")
@@ -274,6 +279,36 @@ class SelfTest:
         record = _last_json(state.stdout)
         report.facts["execution_state"] = record.get("state")
         report.check("execution completed", record.get("state") == "completed", record.get("state"))
+
+    def _serve_and_stop(self, limit: int) -> subprocess.CompletedProcess:
+        """Run a service as a runner does: start it, wait for its ready event, stop it.
+
+        A service holds ``jarvis ppl run`` until it is stopped, so the run is
+        started detached (``+no_wait``) and stopped from this process with
+        ``jarvis ppl stop`` on the execution's snapshot, which finds the
+        service in the execution's own directories.
+        """
+        result = self.jarvis(
+            "ppl", "run", "current", f"--execution_id={self.execution_id}", "+no_wait", "+json", log="jarvis-ppl-run.log",
+        )
+        deadline = time.monotonic() + limit
+        root = None
+        while result.returncode == 0 and time.monotonic() < deadline:
+            root = self.execution_root()
+            events = read_jsonl(sorted((root / "progress").glob("*.jsonl"))) if root else []
+            if any(event.get("state") in ("ready", "completed", "failed") for event in events):
+                break
+            time.sleep(1)
+        if root is not None:
+            snapshot = root / "runtime"
+            self.jarvis(
+                "ppl", "stop", "yaml", str(snapshot / "pipeline.yaml"),
+                env={"JARVIS_PIPELINE_SNAPSHOT_DIR": str(snapshot)}, log="jarvis-ppl-stop.log",
+            )
+        get = ("execution", "get", self.execution_id, f"--pipeline_id={self.pipeline}", "+json")
+        while not _last_json(self.jarvis(*get).stdout).get("terminal") and time.monotonic() < deadline + 60:
+            time.sleep(1)
+        return result
 
     # -- checks ------------------------------------------------------------------
 
@@ -285,6 +320,10 @@ class SelfTest:
         report = self.report
         result = self.jarvis("pkg", "path", f"{self.pipeline}.{self.package}", "+shared")
         shared = result.stdout.strip().splitlines()[-1].strip() if result.returncode == 0 and result.stdout.strip() else ""
+        if not shared:
+            # jarvis-cd b1b4d2c prints nothing for +shared; the run used its execution's own directory.
+            own = (self.execution_root() or self.work) / "shared" / self.package
+            shared = str(own) if own.is_dir() else ""
         if not report.check("jarvis pkg path +shared", bool(shared), shared or result.stderr[-400:]):
             raise CheckFailed("no shared directory for the package")
         config = self.contract.resolve_config(self.params, {"shared_dir": shared})

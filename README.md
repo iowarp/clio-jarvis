@@ -20,6 +20,7 @@ submission.
 | `clio_jarvis.lammps` | application | LAMMPS molecular dynamics, running any input script as written. Writes one VTK PolyData frame of the atoms (frames/frame_*.vtp) per dump interval. |
 | `clio_jarvis.gromacs` | application | GROMACS 2024.3 biomolecular dynamics on the person's mdp, structure and topology, with the preparation stages as gmx commands. Writes one VTK PolyData frame of the atoms per frame interval. |
 | `clio_jarvis.pvserver` | service | A ParaView 5.13.1 `pvserver` bound to 127.0.0.1, with a ready record and a stop record. |
+| `clio_jarvis.slicer3d` | service | The 3D Slicer engine of clio-kit's slicer3d MCP server, with no display, bound to 127.0.0.1 behind a bearer token it makes on the node. A stop saves its scene. |
 
 ## Install
 
@@ -50,6 +51,7 @@ jarvis-cd's `install_method`, `install_query` and `install_repos`:
 | `lammps` | `lammps@20240829.1 +mpi` | none (Spack's builtin recipe, so a site's LAMMPS is reused) |
 | `gromacs` | `gromacs@2024.3 +mpi` | none (Spack's builtin recipe, so a site's GROMACS is reused) |
 | `pvserver` | `paraview@5.13.1 +mpi +adios2 +python ~qt ^[virtuals=gl] osmesa` | none (Spack's builtin recipe) |
+| `slicer3d` | `trame-slicer[standalone]==2.1.1 slicer-core==5.11.0.6` (`install_method: pip`) | none (pip has none) |
 
 ```bash
 jarvis ppl install +check    # what is already there, what would be built
@@ -78,8 +80,12 @@ image, with apptainer or rootless podman). The query is then pip requirements,
 conda specs or an image, and conda takes `install_channels`. jarvis-cd owns
 what each method does. The validator refuses pip and conda for a `pencil2d` or
 `block3d` code and for a query that names an MPI (`mpi4py` too), so the site's
-MPI is always the one used, and an MPI pinned in a Spack query. All the
-packages here are MPI codes or ParaView, so they all use Spack.
+MPI is always the one used, and an MPI pinned in a Spack query. The packages
+here that are MPI codes or ParaView use Spack. `slicer3d` is Python wheels with
+no MPI, so it uses pip: `trame-slicer[standalone]==2.1.1 slicer-core==5.11.0.6`.
+jarvis-cd makes the venv with the Python JARVIS runs on, or with the package's
+`install_python`, and builds only inside an allocation (`+submit`) unless
+`+allow_local` says otherwise.
 
 `_spack/` is a Spack repository with namespace `clio`, written for Spack
 0.23.1:
@@ -108,7 +114,7 @@ more than the generic checks, `selftest.py`. `contract.yaml` follows
 | `sizing` | How the case maps to ranks and nodes: the mesh, the decomposition (`pencil2d`, `block3d`, `data-parallel` or `none`), the rules for choosing `nprocs`, processes per node (`param`, `default: physical_cores` and `cores`, the parameter with the target partition's physical cores per node), the node count (`ceil_div: [nprocs, ppn]`) and an optional cost rule. Arithmetic (`div`, `mul`, `add`, `ceil_div`) takes two operands, each a number, a parameter name or more arithmetic, so a frame count with the first frame is `{add: [{div: [nsteps, nstout]}, 1]}`. |
 | `outputs` | One entry per output: path, format, role and, for snapshots, reader, expected steps and display. Snapshots become view descriptors; `statistics`, `restart` and `result` outputs are reported as artifacts when the run has written them. |
 | `progress` | Stdout patterns for steps, completion and readiness. `announces: before-write` means the step line comes before that step is readable. `output` names the snapshots output whose frames the steps are. Without it the steps are the program's own (timesteps, iterations), and each snapshots output gives `every`, its steps per frame, and optionally `first`, the step of its first frame (default 0; Xcompact3d's is `ioutput`), with frames at `first` and each `every` steps after it. A snapshots output with `follow: {signal: mtime}` (a time series a viewer rereads whole, such as a CSV of a value per reported timestep) has no frame count: it takes no `every` or `expected_steps`, and `output` can't name it. |
-| `service` | Services only: ports, health check, protection, stop signal and stop record, the jarvis-cd service runtime it reports (`runtime`: record, lifecycle, endpoint), maximum lifetime, and `data_flow`: which way data moves between the service and the pipeline's other steps (`in`: the steps with outputs feed it, as a solver feeds pvserver; `out`: it feeds them), whatever order JARVIS starts them in. |
+| `service` | Services only: ports, health check, protection (the bind, a `connect_id`, or a `token` the service makes on its node and reports only as protected endpoint data, with the 0600 `record` that holds it), stop signal and stop record, the jarvis-cd service runtime it reports (`runtime`: record, lifecycle, endpoint), maximum lifetime, and `data_flow`: which way data moves between the service and the pipeline's other steps (`in`: the steps with outputs feed it, as a solver feeds pvserver; `out`: it feeds them), whatever order JARVIS starts them in. |
 | `provenance` | The input files relay hashes into the job's record, and the upstream code. |
 | `selftest` | Parameters and time limit for the self-test, and an optional extra check script. |
 
@@ -188,10 +194,16 @@ The self-test checks:
   the output with the descriptor's reader and checks the step count, arrays,
   time and a changing field, then saves a screenshot.
 - Services: one `ready` event with a port, and a SIGTERM stop that writes the
-  stop record.
+  stop record. A service holds `jarvis ppl run` until it is stopped, so the
+  self-test starts the run with `+no_wait` and stops it with `jarvis ppl stop`
+  on the execution's snapshot.
 - The package's own `selftest.py`. For pvserver, two pvpython clients in
   turn connect, render a sphere on the server and disconnect; after each one
-  the supervisor must have a new pvserver listening on the same port.
+  the supervisor must have a new pvserver listening on the same port. For
+  slicer3d, the engine answers its health route with the token and refuses it
+  without, opens a volume the check writes, counts the voxels a threshold
+  script segments, and saves its scene on SIGTERM; the token must be in the
+  endpoint record only.
 
 Run the unit tests with `pytest`.
 
@@ -423,6 +435,57 @@ linger does.
 
 The linger runs inside the job's walltime, so a walltime that leaves no room
 after the solver shortens it.
+
+### slicer3d
+
+The 3D Slicer engine that clio-kit's `slicer3d` MCP server drives, run where
+the data is. The five files in `engine/` are clio-kit's, vendored unchanged
+(slicer3d 1.0.0, commit 1583a1d; `engine/NOTICE`), and a test pins their
+SHA-256. `jarvis ppl install` builds the engine's venv with pip from the
+pinned `install_query`; `start` runs the engine with that venv's Python.
+
+| Parameter | Default | Meaning |
+|---|---|---|
+| `port` | 0 | TCP port on 127.0.0.1; 0 picks a free port, and the ready event carries it. |
+| `autosave_seconds` | 30 | Seconds after a change before the engine saves the scene. |
+| `max_lifetime` | none | Seconds before the engine stops itself, saving its scene. Absent means it runs until it is stopped. |
+| `state_dir` | `{shared_dir}/slicer3d` | Where the records, the log and the default scene go. |
+| `install_python` | empty | The Python the venv is made with (clio-kit uses 3.12; slicer-core has wheels for 3.10 to 3.13). Empty means the Python JARVIS runs on. |
+| `walltime` | none | Scheduler wall-time limit in seconds. Absent means no limit. |
+
+It is one process on one node. Segmenting a volume peaks at about 3.5 times
+the volume's size in memory, so size the node by the volume, not by ranks.
+Linux needs `libEGL.so.1` for offscreen rendering; the engine gets no `DISPLAY`.
+
+The supervisor makes a bearer token on the node, hands it to the engine on
+stdin and requires nothing else of the site. The token is protected endpoint
+data. It is in two places only: `slicer3d-endpoint.json` in `state_dir` (mode
+0600, removed at stop), and jarvis-cd's owner-private service authority, which
+`jarvis execution resolve-service-runtime-authority` gives a trusted
+connector. It is never on a command line, in the log, in the ready line or in
+the ready and stop records; the ready record and the service runtime carry its
+SHA-256. A request without it gets 401.
+
+`slicer3d-endpoint.json` holds `{"address": "127.0.0.1:PORT", "token": ...,
+"where": <node>}`, the record clio-kit's server attaches through: forward the
+port to the machine the server runs on, copy the record there, and set
+`SLICER3D_ENGINE_ENDPOINT` to it. The server's tools then run on the node's
+files and memory and say the engine runs on `where`.
+
+When JARVIS binds a service runtime (`jarvis ppl run`), the supervisor
+reports `starting`, `ready`, `stopping` and `stopped` (or `failed`) with the
+node and the port as the endpoint. A background start holds for the engine's
+life. `stop` sends SIGTERM: the engine saves its scene if it changed, and
+`slicer3d-stop.json` (`clio.service-stop.v1`) names it in `scene_file`. The
+scene is where the client asked for it when it opened the volume, else
+`state_dir/scene/scene.mrb`. To stop a run from another shell, stop its
+execution's snapshot, which finds the engine in the execution's directories:
+
+```bash
+jarvis ppl run current --execution_id=ID +no_wait
+X=<shared>/<pipeline>/executions/ID
+JARVIS_PIPELINE_SNAPSHOT_DIR=$X/runtime jarvis ppl stop yaml $X/runtime/pipeline.yaml
+```
 
 Every package's `walltime` works the same way. There is no default and no
 cap, absent means no limit, and the resolved record then gives no

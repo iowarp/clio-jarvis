@@ -1,0 +1,114 @@
+schema: clio.package-contract.v1
+package: slicer3d
+title: 3D Slicer engine
+version: 0.1.0
+kind: service
+summary: >-
+  The 3D Slicer engine of clio-kit's slicer3d MCP server (trame-slicer 2.1.1 on
+  slicer-core 5.11.0.6), run on a node with no display and bound to 127.0.0.1.
+  jarvis ppl install builds its venv with pip. clio-kit's server attaches to
+  it through a forwarded port and the endpoint record, and then opens volumes,
+  runs segmentation scripts and exports label volumes on the node's memory
+  and files. Every request needs a bearer token the package makes on the
+  node; it is reported only as protected endpoint data. A stop lets the engine
+  save its scene first, and slicer3d-stop.json names the saved file.
+
+parameters:
+  required: [port]
+  properties:
+    port: {minimum: 0, maximum: 65535}
+    autosave_seconds: {minimum: 1, maximum: 3600}
+    # No default and no cap: absent means the engine runs until it is stopped.
+    max_lifetime: {minimum: 1}
+    ppn: {const: 1}
+    walltime: {minimum: 1}
+  review: [port, install_python, max_lifetime, walltime, queue]
+  fill:
+    state_dir: "{shared_dir}/slicer3d"
+
+resources:
+  process_count: 1
+  duration: {param: walltime}
+  queue_name: {param: queue}
+
+sizing:
+  mesh: >-
+    The volume a client opens. Segmenting it peaks at about 3.5 times the
+    volume's size in memory (voxels times bytes per voxel), so the node needs
+    that much free; the engine's probe operation reports both before a load.
+  decomposition: none
+  ranks: >-
+    One process on one node, whatever the volume: 3D Slicer's core is not
+    distributed. Scale by choosing a node with more memory, not more ranks.
+  processes_per_node: {param: ppn, default: physical_cores, cores: cores_per_node}
+  nodes: 1
+
+outputs: []
+
+progress:
+  unit: service
+  ready_pattern: '^clio-slicer3d ready port=(?P<port>\d+)\b'
+
+service:
+  ports:
+    - name: engine
+      protocol: http
+      port: {param: port}
+      bind: 127.0.0.1
+      health:
+        kind: http-get
+        path: /clio/health
+        note: >-
+          Answers 200 with the token and 401 without it. Port 0 means the
+          ready event carries the chosen port.
+      protection:
+        bind: loopback
+        token:
+          scheme: bearer
+          record: "{state_dir}/slicer3d-endpoint.json"
+        note: >-
+          Reached only through a forwarded port. Every route needs the bearer
+          token, which the supervisor makes on the node and hands the engine on
+          its stdin. The token is protected endpoint data: it is in the 0600
+          endpoint record and in jarvis-cd's owner-private service authority
+          (the runtime record carries its SHA-256), and nowhere else.
+  stop:
+    signal: SIGTERM
+    writes: "{state_dir}/slicer3d-stop.json"
+    record: clio.service-stop.v1
+    # Within jarvis-cd's 20 s stop grace. The engine saves its scene in this time.
+    grace_seconds: 15
+  runtime:
+    record: jarvis.service-runtime.v2
+    lifecycle: [starting, ready, stopping, stopped, failed]
+    endpoint:
+      host: node
+      port: {param: port}
+      note: >-
+        host is the node the engine runs on (the one running JARVIS) and port
+        the engine's HTTP port. It binds 127.0.0.1 there, so a client reaches
+        http://127.0.0.1:port through a forward to host. The runtime's
+        authorization is the token's SHA-256.
+  max_lifetime: {param: max_lifetime}
+
+provenance:
+  inputs: []
+  upstream:
+    - name: clio-kit slicer3d engine (vendored in engine/, commit 1583a1d)
+      version: "1.0.0"
+      url: https://github.com/iowarp/clio-kit/tree/main/mcp-servers/slicer3d
+    - name: trame-slicer
+      version: "2.1.1"
+      url: https://pypi.org/project/trame-slicer/2.1.1/
+    - name: slicer-core
+      version: "5.11.0.6"
+      url: https://pypi.org/project/slicer-core/5.11.0.6/
+
+selftest:
+  # The generic runner's 'jarvis ppl run' starts the engine through JARVIS and
+  # stops it. selftest.py then starts the supervisor again and uses the engine:
+  # health with and without the token, a threshold script on a volume it
+  # writes, and a stop that saves the scene.
+  params: {port: 0}
+  max_seconds: 600
+  script: selftest.py
