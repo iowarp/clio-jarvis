@@ -17,7 +17,9 @@ scene, and ``slicer3d-stop.json`` names the file.
 
 The engine's software is the contract's install part: ``jarvis ppl install``
 builds a venv with pip and puts it first on the pipeline's ``PATH``
-(``VIRTUAL_ENV``); ``start`` runs the engine with that venv's Python.
+(``VIRTUAL_ENV``); ``start`` runs the engine with that venv's Python. The install
+adds no system libraries: a node with no ``libEGL.so.1`` gets one through
+``renderer_dir``, a directory the site keeps (see the supervisor).
 """
 
 from __future__ import annotations
@@ -68,6 +70,16 @@ class Slicer3d(Service):
                 "default": "",
             },
             {"name": "port", "msg": "TCP port on 127.0.0.1; 0 picks a free port", "type": int, "default": 0},
+            {
+                "name": "renderer_dir",
+                "msg": (
+                    "A directory on the site whose lib/ holds libEGL.so.1 and a Mesa driver (a conda environment "
+                    "with mesalib, libegl, libglvnd and libgl), for nodes with no system EGL; empty means the "
+                    "node's own"
+                ),
+                "type": str,
+                "default": "",
+            },
             {
                 "name": "autosave_seconds",
                 "msg": "Seconds after a change before the engine saves the scene",
@@ -168,6 +180,15 @@ class Slicer3d(Service):
         ]
         if config.get("max_lifetime") not in (None, ""):
             argv += ["--max-lifetime", str(int(config["max_lifetime"]))]
+        renderer = str(config.get("renderer_dir") or "").strip()
+        if renderer:
+            if not (Path(renderer) / "lib" / "libEGL.so.1").exists():
+                raise RuntimeError(
+                    f"slicer3d's renderer_dir {renderer!r} holds no lib/libEGL.so.1; make it with "
+                    "'micromamba create -p DIR -c conda-forge mesalib libegl libglvnd libgl', or leave it empty "
+                    "to use the node's own EGL"
+                )
+            argv += ["--renderer-dir", renderer]
         self._clio_service_exec = Exec(
             shlex.join(argv),
             LocalExecInfo(

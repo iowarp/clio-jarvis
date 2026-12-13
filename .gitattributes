@@ -1,0 +1,2 @@
+# The vendored engine files are pinned by SHA-256 (tests/test_contract.py); never newline-convert them.
+clio_jarvis/slicer3d/engine/* text eol=lf

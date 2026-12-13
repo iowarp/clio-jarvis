@@ -450,12 +450,36 @@ pinned `install_query`; `start` runs the engine with that venv's Python.
 | `autosave_seconds` | 30 | Seconds after a change before the engine saves the scene. |
 | `max_lifetime` | none | Seconds before the engine stops itself, saving its scene. Absent means it runs until it is stopped. |
 | `state_dir` | `{shared_dir}/slicer3d` | Where the records, the log and the default scene go. |
+| `renderer_dir` | empty | A directory on the site whose `lib/` holds `libEGL.so.1` and a Mesa driver, for nodes with no system EGL. Empty means the node's own. See [A node with no EGL](#a-node-with-no-egl). |
 | `install_python` | empty | The Python the venv is made with (clio-kit uses 3.12; slicer-core has wheels for 3.10 to 3.13). Empty means the Python JARVIS runs on. |
 | `walltime` | none | Scheduler wall-time limit in seconds. Absent means no limit. |
 
 It is one process on one node. Segmenting a volume peaks at about 3.5 times
 the volume's size in memory, so size the node by the volume, not by ranks.
 Linux needs `libEGL.so.1` for offscreen rendering; the engine gets no `DISPLAY`.
+
+#### A node with no EGL
+
+The install is Python wheels only and adds no system libraries. Where the
+nodes have no `libEGL.so.1` (a cluster image without Mesa's EGL), keep a
+renderer in your own space and name it:
+
+```bash
+micromamba create -p /shared/renderer -c conda-forge mesalib libegl libglvnd libgl   # about 375 MB
+jarvis pkg conf slicer3d renderer_dir=/shared/renderer
+```
+
+The supervisor then puts `renderer_dir/lib` first on the engine's library
+path and points EGL at the directory's vendor file and drivers
+(`__EGL_VENDOR_LIBRARY_DIRS`, `LIBGL_DRIVERS_PATH`). Mesa's software renderer
+keeps its buffers in an anonymous file under `XDG_RUNTIME_DIR`; a batch job
+often has none, so when the environment names no directory that can be
+written the supervisor makes a private one on `/dev/shm` (else in
+`state_dir`) and removes it at stop. Before it launches anything the
+supervisor loads `libEGL.so.1` with the engine's Python: when that fails the
+start fails with cause `no_renderer`, and `slicer3d-stop.json` carries the
+loader's message and this remedy. On Ares (Ubuntu 22.04 compute nodes, no
+EGL, no GPU) this draws with Mesa 26.3.1's llvmpipe.
 
 The supervisor makes a bearer token on the node, hands it to the engine on
 stdin and requires nothing else of the site. The token is protected endpoint

@@ -1,7 +1,7 @@
 schema: clio.package-contract.v1
 package: slicer3d
 title: 3D Slicer engine
-version: 0.1.0
+version: 0.2.0
 kind: service
 summary: >-
   The 3D Slicer engine of clio-kit's slicer3d MCP server (trame-slicer 2.1.1 on
@@ -12,6 +12,10 @@ summary: >-
   and files. Every request needs a bearer token the package makes on the
   node; it is reported only as protected endpoint data. A stop lets the engine
   save its scene first, and slicer3d-stop.json names the saved file.
+  The engine draws through libEGL.so.1 with no display; the install adds no
+  system libraries, so on nodes without one renderer_dir names a directory
+  that holds it (a conda environment with Mesa), and a start with none fails
+  with cause no_renderer and the remedy in slicer3d-stop.json.
 
 parameters:
   required: [port]
@@ -22,7 +26,7 @@ parameters:
     max_lifetime: {minimum: 1}
     ppn: {const: 1}
     walltime: {minimum: 1}
-  review: [port, install_python, max_lifetime, walltime, queue]
+  review: [port, install_python, renderer_dir, max_lifetime, walltime, queue]
   fill:
     state_dir: "{shared_dir}/slicer3d"
 

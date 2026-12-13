@@ -34,6 +34,15 @@ token as the bearer authority (the record carries its SHA-256; the token stays
 in jarvis-cd's owner-private store). Without one, only the standard library is
 needed.
 
+The engine draws with no display, through ``libEGL.so.1``. On a node that
+has none, ``--renderer-dir`` names a directory that does (a conda environment
+with Mesa: ``lib/libEGL.so.1``, ``share/glvnd/egl_vendor.d`` and ``lib/dri``),
+and the engine gets it on its library path. Mesa's software renderer keeps its
+buffers in an anonymous file under ``XDG_RUNTIME_DIR``; where the node gives
+none that can be written, the supervisor makes a private one for the engine's
+life. An engine Python that cannot load ``libEGL.so.1`` fails the start with
+cause ``no_renderer`` before anything is launched.
+
 The start has no deadline of its own: loading 3D Slicer from a busy shared
 filesystem can take minutes, and jarvis-cd watches a background start for a
 stall. An engine that exits before it is ready fails the start (reason
@@ -47,6 +56,7 @@ import hashlib
 import json
 import os
 import secrets
+import shutil
 import signal
 import socket
 import subprocess
@@ -126,11 +136,75 @@ def engine_command(args: argparse.Namespace, port: int) -> list[str]:
     ]
 
 
-def engine_environment(environ: dict[str, str] | None = None) -> dict[str, str]:
-    """The supervisor's environment without a display: the engine renders offscreen."""
+RENDERER_LIBRARY = "libEGL.so.1"
+
+
+def renderer_environment(renderer_dir: str) -> dict[str, str]:
+    """What puts a renderer kept in ``renderer_dir`` in front of the node's own (none without one)."""
+    if not renderer_dir:
+        return {}
+    root = Path(renderer_dir)
+    values = {"LD_LIBRARY_PATH": str(root / "lib")}
+    if (root / "share" / "glvnd" / "egl_vendor.d").is_dir():
+        values["__EGL_VENDOR_LIBRARY_DIRS"] = str(root / "share" / "glvnd" / "egl_vendor.d")
+    if (root / "lib" / "dri").is_dir():
+        values["LIBGL_DRIVERS_PATH"] = str(root / "lib" / "dri")
+    return values
+
+
+def writable_directory(path: str) -> bool:
+    return bool(path) and os.path.isdir(path) and os.access(path, os.W_OK | os.X_OK)
+
+
+def make_runtime_dir(state_dir: Path, environ: dict[str, str]) -> str | None:
+    """A private runtime directory when the environment names none that can be written.
+
+    The node's memory disk first (the software renderer maps its buffers
+    there), else the state directory. None when the environment's own works.
+    """
+    if writable_directory(environ.get("XDG_RUNTIME_DIR", "")):
+        return None
+    name = f"clio-slicer3d-{os.getuid() if hasattr(os, 'getuid') else 0}-{os.getpid()}"
+    for base in (Path("/dev/shm"), state_dir):
+        if writable_directory(str(base)):
+            path = base / name
+            path.mkdir(mode=0o700, exist_ok=True)
+            return str(path)
+    return None
+
+
+def engine_environment(
+    environ: dict[str, str] | None = None, renderer_dir: str = "", runtime_dir: str | None = None
+) -> dict[str, str]:
+    """The supervisor's environment without a display: the engine renders offscreen.
+
+    With ``renderer_dir`` its libraries come before the node's own, and
+    ``runtime_dir`` replaces an ``XDG_RUNTIME_DIR`` that cannot be written.
+    """
     values = dict(os.environ if environ is None else environ)
     values.pop("DISPLAY", None)
+    for name, value in renderer_environment(renderer_dir).items():
+        if name == "LD_LIBRARY_PATH" and values.get(name):
+            value = value + os.pathsep + values[name]
+        values[name] = value
+    if runtime_dir:
+        values["XDG_RUNTIME_DIR"] = runtime_dir
     return values
+
+
+def renderer_missing(python: str, environment: dict[str, str]) -> str | None:
+    """Why the engine's Python cannot load the renderer library, or None when it can (or is not on Linux)."""
+    if not sys.platform.startswith("linux"):
+        return None
+    probe = f"import ctypes; ctypes.CDLL({RENDERER_LIBRARY!r})"
+    try:
+        result = subprocess.run([python, "-c", probe], env=environment, capture_output=True, text=True, timeout=120)
+    except (OSError, subprocess.SubprocessError) as error:
+        return f"{type(error).__name__}: {error}"
+    if result.returncode == 0:
+        return None
+    lines = (result.stderr or result.stdout).strip().splitlines()
+    return lines[-1] if lines else f"exit {result.returncode}"
 
 
 class RuntimeReport:
@@ -194,6 +268,7 @@ class Supervisor:
         self.recent: deque[str] = deque(maxlen=20)
         self.stdout_open = True
         self.log = None
+        self.cause: dict | None = None
 
     def say(self, text: str) -> None:
         """Print one line for JARVIS and log it; a closed stdout (JARVIS has gone) is not an error."""
@@ -245,12 +320,35 @@ class Supervisor:
         def runtime(_lifecycle: str, _message: str) -> None:
             """Replaced by the bound service runtime below; nothing to report before that."""
 
+        runtime_dir = make_runtime_dir(state, dict(os.environ))
+        environment = engine_environment(renderer_dir=args.renderer_dir, runtime_dir=runtime_dir)
         try:
             runtime = RuntimeReport(state, port, token)  # first: a binding jarvis-cd refuses starts nothing
+            missing = renderer_missing(args.python, environment)
+            if missing is not None:
+                self.cause = {
+                    "code": "no_renderer",
+                    "message": (
+                        f"the engine's Python cannot load {RENDERER_LIBRARY}, which it draws with when there is "
+                        "no display"
+                    ),
+                    "detail": missing,
+                    "renderer_dir": args.renderer_dir or None,
+                    "remedy": (
+                        "install the system's EGL library with a Mesa driver (Debian or Ubuntu: libegl1 "
+                        "libgl1-mesa-dri), or set renderer_dir to a directory that holds one, such as a conda "
+                        "environment made with: micromamba create -p DIR -c conda-forge mesalib libegl libglvnd libgl"
+                    ),
+                }
+                raise RuntimeError(f"no_renderer: {self.cause['message']} ({missing}); {self.cause['remedy']}")
+            if args.renderer_dir:
+                self.note(f"renderer from {args.renderer_dir}")
+            if runtime_dir:
+                self.note(f"runtime directory {runtime_dir} (the environment named none that can be written)")
             engine = subprocess.Popen(
                 engine_command(args, port),
                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                env=engine_environment(), cwd=state, text=True, start_new_session=True,
+                env=environment, cwd=state, text=True, start_new_session=True,
             )
             threading.Thread(target=self.forward, args=(engine.stdout,), daemon=True).start()
             engine.stdin.write(token + "\n")
@@ -277,6 +375,7 @@ class Supervisor:
                     "supervisor_pid": os.getpid(),
                     "engine_pid": engine.pid,
                     "python": args.python,
+                    "renderer_dir": args.renderer_dir or None,
                     "service_instance_id": getattr(runtime, "instance_id", None),
                     "started_at": started,
                     "ready_at": ready_at,
@@ -317,10 +416,14 @@ class Supervisor:
             "scene_file": saved,
             "scene_saved": bool(saved) and Path(saved).is_file(),
             "python": args.python,
+            "renderer_dir": args.renderer_dir or None,
+            "cause": self.cause,
             "evidence": list(self.recent) if failed else [],
             "log": str(state / LOG_FILE),
         }
         (state / ENDPOINT_FILE).unlink(missing_ok=True)  # the token ended with the engine
+        if runtime_dir:
+            shutil.rmtree(runtime_dir, ignore_errors=True)
         write_json(state / STOP_FILE, record)
         try:
             runtime("failed" if failed else "stopped", (
@@ -365,6 +468,10 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--state-dir", required=True, help="directory for the records, the log and the default scene")
     parser.add_argument("--python", required=True, help="the engine venv's Python (trame-slicer and slicer-core)")
     parser.add_argument("--port", type=int, default=0, help="TCP port on 127.0.0.1; 0 picks a free one")
+    parser.add_argument(
+        "--renderer-dir", default="",
+        help=f"a directory whose lib/ holds {RENDERER_LIBRARY} and a Mesa driver, for a node with no system EGL",
+    )
     parser.add_argument("--autosave-seconds", type=_positive, default=30.0)
     parser.add_argument("--max-lifetime", type=_positive, default=None, help="seconds before it stops itself")
     parser.add_argument("--grace", type=_positive, default=15.0, help="seconds the engine gets to save and exit")
