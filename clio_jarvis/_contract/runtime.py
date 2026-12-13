@@ -9,6 +9,7 @@ progress records, each carrying the output's view descriptor (RL43).
 
 from __future__ import annotations
 
+from collections import deque
 import glob
 import math
 import os
@@ -33,6 +34,9 @@ from .spec import VIEW_ROLE, Contract, evaluate, is_reread, is_view, load_contra
 
 STEP_SCHEMA = "clio.step.v1"
 SERVICE_READY_SCHEMA = "clio.service-ready.v1"
+UNFINISHED_SCHEMA = "clio.unfinished.v1"
+_TAIL_MAX_LINES = 10
+_TAIL_MAX_LINE_CHARS = 240
 
 _STRUCTURES = {
     "file": ArtifactStructure.FILE,
@@ -97,6 +101,7 @@ class _LineReader:
         self.done_re = re.compile(progress["done_pattern"]) if "done_pattern" in progress else None
         self.ready_re = re.compile(progress["ready_pattern"]) if "ready_pattern" in progress else None
         self.lines = LineBuffer()
+        self.tail: deque[str] = deque(maxlen=_TAIL_MAX_LINES)
         self.last_step = 0
         self.ready = False
         self.done = False
@@ -104,7 +109,10 @@ class _LineReader:
     def feed(self, text: str, *, finalize: bool = False) -> list[_Event]:
         events: list[_Event] = []
         for line in self.lines.feed(text, finalize=finalize):
-            event = self._line(line.strip())
+            stripped = line.strip()
+            if stripped:
+                self.tail.append(stripped[:_TAIL_MAX_LINE_CHARS])
+            event = self._line(stripped)
             if event is not None:
                 events.append(event)
         return events
@@ -135,6 +143,7 @@ class _LineReader:
 
     def reset(self) -> None:
         self.lines.reset()
+        self.tail.clear()
         self.last_step = 0
         self.ready = False
         self.done = False
@@ -189,7 +198,11 @@ class ContractProgressAdapter:
         if self.terminal:
             return observations
         if return_code == 0:
-            observations.append(self._completed("process_exit_zero"))
+            if self.reader.done_re is not None and not self.reader.done:
+                observations.append(self._unfinished(return_code))
+            else:
+                signal = "application_reported_done" if self.reader.done else "process_exit_zero"
+                observations.append(self._completed(signal, return_code=return_code))
         else:
             observations.append(self._failed(return_code))
         return observations
@@ -256,16 +269,26 @@ class ContractProgressAdapter:
             },
         )
 
-    def _completed(self, signal: str) -> ProgressObservation:
+    def _completed(self, signal: str, *, return_code: int | None = None) -> ProgressObservation:
         self.terminal = True
         shared = self.shared
-        metadata: dict[str, Any] = {"completion_signal": signal}
+        metadata: dict[str, Any] = {
+            "completion_signal": signal,
+            "done_pattern_declared": self.reader.done_re is not None,
+        }
+        if return_code is not None:
+            metadata["return_code"] = return_code
+        if self.reader.done_re is not None:
+            metadata["done_matched"] = self.reader.done
         if shared.steps:
             last = self.reader.last_step
-            metadata["clio"] = {"schema": STEP_SCHEMA, "step": last}
+            clio_record: dict[str, Any] = {"schema": STEP_SCHEMA, "step": last}
+            if shared.total is not None:
+                clio_record["expected_steps"] = shared.total
             if shared.output is not None:
-                metadata["clio"].update(output=shared.output["name"], visible_steps=last,
-                                        view=shared.view(growing=False))
+                clio_record.update(output=shared.output["name"], visible_steps=last,
+                                   view=shared.view(growing=False))
+            metadata["clio"] = clio_record
             current = float(last)
             total = float(shared.total) if shared.total is not None else None
             if total is not None and current > total:
@@ -279,6 +302,60 @@ class ContractProgressAdapter:
         return ProgressObservation(
             label=label,
             state=ProgressState.COMPLETED,
+            current=current,
+            total=total,
+            unit=shared.unit,
+            message=message,
+            metadata=metadata,
+        )
+
+    def _unfinished(self, return_code: int) -> ProgressObservation:
+        self.terminal = True
+        shared = self.shared
+        last = self.reader.last_step
+        tail = list(self.reader.tail)
+        evidence: dict[str, Any] = {
+            "schema": UNFINISHED_SCHEMA,
+            "return_code": return_code,
+            "done_pattern_declared": True,
+            "done_matched": False,
+            "log_tail": tail,
+        }
+        metadata: dict[str, Any] = {
+            "completion_signal": "missing_done_pattern",
+            "return_code": return_code,
+            "done_pattern_declared": True,
+            "done_matched": False,
+            "unfinished": evidence,
+        }
+        if shared.steps:
+            evidence["last_step"] = last
+            evidence["total"] = shared.total
+            evidence["unit"] = shared.unit
+            clio_record: dict[str, Any] = {"schema": STEP_SCHEMA, "step": last}
+            if shared.total is not None:
+                clio_record["expected_steps"] = shared.total
+            metadata["clio"] = clio_record
+            total = float(shared.total) if shared.total is not None else None
+            current = float(last)
+            if total is not None and current > total:
+                current = total
+            of_total = f" of {shared.total}" if shared.total is not None else ""
+            label = "simulation"
+            message = (
+                f"{self.package} exited with status {return_code} without printing its "
+                f"completion line (last {shared.unit}: {last}{of_total})"
+            )
+        else:
+            current = total = None
+            label = "service"
+            message = (
+                f"{self.package} exited with status {return_code} without printing its "
+                "completion line"
+            )
+        return ProgressObservation(
+            label=label,
+            state=ProgressState.FAILED,
             current=current,
             total=total,
             unit=shared.unit,
@@ -354,7 +431,8 @@ class ContractArtifactAdapter:
         observations = self._observe("", finalize=True)
         if self.terminal:
             return observations
-        final = ArtifactState.FINALIZED if return_code == 0 else ArtifactState.INCOMPLETE
+        done_ok = self.reader.done_re is None or self.reader.done
+        final = ArtifactState.FINALIZED if (return_code == 0 and done_ok) else ArtifactState.INCOMPLETE
         written = [output for output in self.others if _exists(self._path(output), output["path_kind"])]
         if not self.state and not written:
             return observations
