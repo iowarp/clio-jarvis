@@ -14,7 +14,12 @@ In ``--state-dir`` it writes:
 - ``slicer3d.log``: the engine's output and the supervisor's own lines;
 - ``slicer3d-endpoint.json`` (mode 0600, removed at stop): ``{"address":
   "127.0.0.1:PORT", "token": ..., "where": <this node>}``, the record
-  clio-kit's slicer3d server attaches through (``SLICER3D_ENGINE_ENDPOINT``);
+  clio-kit's slicer3d server attaches through. ``address`` is where a client
+  reaches the engine: this node's port, or, when clio-relay serves the
+  package, the loopback port relay forwards it to on the person's machine
+  (relay names it in ``CLIO_RELAY_LOCAL_PORT_ENGINE``), with this node's own
+  in ``node_address``. Downloaded to that machine as it is, the record is all
+  the server needs;
 - ``slicer3d-ready.json`` (``clio.service-ready.v1``): node, port, pids and
   the endpoint record's path, with the token's SHA-256 only;
 - ``slicer3d-stop.json`` (``clio.service-stop.v1``): why it stopped and the
@@ -137,6 +142,24 @@ def engine_command(args: argparse.Namespace, port: int) -> list[str]:
 
 
 RENDERER_LIBRARY = "libEGL.so.1"
+#: clio-relay's name for the loopback port it forwards the contract's ``engine`` port to.
+FORWARDED_PORT_ENV = "CLIO_RELAY_LOCAL_PORT_ENGINE"
+
+
+def endpoint_record(port: int, token: str, host: str, environ: dict[str, str] | None = None) -> dict:
+    """The record a client attaches through: where it reaches the engine, and the token.
+
+    A client on this node reaches the engine's own port. When clio-relay
+    serves the package, the client is on the person's machine and reaches the
+    loopback port relay forwards there, so that is the address.
+    """
+    values = os.environ if environ is None else environ
+    node = f"{BIND}:{port}"
+    record = {"address": node, "token": token, "where": host}
+    forwarded = str(values.get(FORWARDED_PORT_ENV) or "").strip()
+    if forwarded.isdigit() and 0 < int(forwarded) < 65536:
+        record.update(address=f"{BIND}:{int(forwarded)}", node_address=node, forwarded_by="clio-relay")
+    return record
 
 
 def renderer_environment(renderer_dir: str) -> dict[str, str]:
@@ -363,7 +386,8 @@ class Supervisor:
                 self.stop("failed-to-start")
             if self.stop_reason is None and engine.poll() is None:
                 ready_at = now()
-                write_json(state / ENDPOINT_FILE, {"address": f"{BIND}:{port}", "token": token, "where": host}, 0o600)
+                endpoint = endpoint_record(port, token, host)
+                write_json(state / ENDPOINT_FILE, endpoint, 0o600)
                 write_json(state / READY_FILE, {
                     "schema": READY_SCHEMA,
                     "host": host,
@@ -371,6 +395,7 @@ class Supervisor:
                     "port": port,
                     "url": f"http://{BIND}:{port}",
                     "endpoint_record": str(state / ENDPOINT_FILE),
+                    "client_address": endpoint["address"],
                     "token_sha256": hashlib.sha256(token.encode("ascii")).hexdigest(),
                     "supervisor_pid": os.getpid(),
                     "engine_pid": engine.pid,

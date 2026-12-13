@@ -1247,3 +1247,16 @@ def test_slicer3d_renderer_dir_is_a_reviewed_parameter():
     contract = load_contract(REPO_PACKAGES_DIR / "slicer3d")
     assert "renderer_dir" in contract.data["parameters"]["review"]
     assert contract.defaults()["renderer_dir"] == ""
+
+
+def test_slicer3d_endpoint_record_names_the_port_relay_forwards_to():
+    supervisor = _load_slicer3d_supervisor()
+    on_node = supervisor.endpoint_record(55557, "t" * 64, "node07", {})
+    assert on_node == {"address": "127.0.0.1:55557", "token": "t" * 64, "where": "node07"}
+    served = supervisor.endpoint_record(55557, "t" * 64, "node07", {"CLIO_RELAY_LOCAL_PORT_ENGINE": "49400"})
+    assert served == {
+        "address": "127.0.0.1:49400", "token": "t" * 64, "where": "node07",
+        "node_address": "127.0.0.1:55557", "forwarded_by": "clio-relay",
+    }
+    for bad in ("", "0", "70000", "port"):
+        assert supervisor.endpoint_record(1, "t", "n", {"CLIO_RELAY_LOCAL_PORT_ENGINE": bad})["address"] == "127.0.0.1:1"

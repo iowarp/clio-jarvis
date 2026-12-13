@@ -491,8 +491,15 @@ the ready and stop records; the ready record and the service runtime carry its
 SHA-256. A request without it gets 401.
 
 `slicer3d-endpoint.json` holds `{"address": "127.0.0.1:PORT", "token": ...,
-"where": <node>}`, the record clio-kit's server attaches through: forward the
-port to the machine the server runs on, copy the record there, and set
+"where": <node>}`, the record clio-kit's server attaches through. Served by
+clio-relay, `address` is the loopback port relay forwards the engine to on the
+person's machine (relay names it in `CLIO_RELAY_LOCAL_PORT_ENGINE`; the node's
+own is kept as `node_address`), so the record works there as it is: download it
+with relay's `files` (`download`, which moves the bytes and returns only
+metadata) and name the downloaded file as `engine` in the server's `open_view`.
+The server takes the record into its own folder and removes the downloaded
+file, so the token is in one place on that machine. Without relay, forward the
+port yourself, copy the record and correct its address, or set
 `SLICER3D_ENGINE_ENDPOINT` to it. The server's tools then run on the node's
 files and memory and say the engine runs on `where`.
 
