@@ -1,6 +1,8 @@
-"""clio-jarvis command line: validate, describe and self-test packages.
+"""clio-jarvis command line: validate, describe and self-test packages, and make one from a script.
 
     python -m clio_jarvis validate [PACKAGE ...]
+    python -m clio_jarvis new REPO PACKAGE --script FILE --dest DIR [--param name=default ...]
+                              [--output PATTERN ...] [--needs REQUIREMENT ...] [--summary TEXT]
     python -m clio_jarvis describe PACKAGE [--set name=value ...]
     python -m clio_jarvis selftest PACKAGE [--set name=value ...] [--work DIR]
 
@@ -31,6 +33,38 @@ def _validate(names: list[str]) -> int:
     return status
 
 
+def _new(args: argparse.Namespace) -> int:
+    from pathlib import Path
+
+    from .scaffold import Request, ScaffoldError, new_repository, parse_parameter
+
+    try:
+        request = Request(
+            repo=args.repo,
+            package=args.package,
+            script=Path(args.script),
+            dest=Path(args.dest),
+            parameters=tuple(parse_parameter(text) for text in args.param),
+            outputs=tuple(args.output),
+            needs=tuple(args.needs),
+            summary=args.summary,
+        )
+        root = new_repository(request)
+    except ScaffoldError as exc:
+        print(f"REFUSED: {exc}")
+        return 1
+    except ContractError as exc:
+        print(f"REFUSED {args.package}: part {exc.part}: {exc.reason}")
+        return 1
+    report = {
+        "repository": str(root),
+        "package": f"{args.repo}.{args.package}",
+        "next": "upload the repository to the site, add it with relay's packages tool, then run it",
+    }
+    print(json.dumps(report))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="clio_jarvis", description=__doc__.splitlines()[0])
     commands = parser.add_subparsers(dest="command", required=True)
@@ -43,10 +77,22 @@ def main(argv: list[str] | None = None) -> int:
     selftest.add_argument("package")
     selftest.add_argument("--set", action="append", default=[], metavar="NAME=VALUE")
     selftest.add_argument("--work", help="parent directory for the run (default ~/.cache/clio-jarvis-selftest)")
+    new = commands.add_parser("new", help="make a package repository around one script")
+    new.add_argument("repo", help="import name of the new repository, lower_snake_case")
+    new.add_argument("package", help="name of the package inside it, lower_snake_case")
+    new.add_argument("--script", required=True, help="the script the package runs")
+    new.add_argument("--dest", required=True, help="directory the repository is written under")
+    new.add_argument("--param", action="append", default=[], metavar="NAME=DEFAULT")
+    new.add_argument("--output", action="append", default=[], metavar="PATTERN")
+    new.add_argument("--needs", action="append", default=[], metavar="REQUIREMENT")
+    new.add_argument("--summary", default="")
     args = parser.parse_args(argv)
 
     if args.command == "validate":
         return _validate(args.packages)
+
+    if args.command == "new":
+        return _new(args)
 
     from ._contract.selftest import parse_overrides
 
