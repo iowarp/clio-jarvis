@@ -93,8 +93,12 @@ def _check(request: Request) -> None:
         raise ScaffoldError(f"repository name {request.repo!r} is this repository's own; choose another")
     if not request.script.is_file():
         raise ScaffoldError(f"script {request.script} is not a file")
-    if (request.dest / request.repo).exists():
-        raise ScaffoldError(f"{request.dest / request.repo} exists; remove it or choose another name")
+    root = request.dest / request.repo
+    if root.exists():
+        if not (root / request.repo / "_contract").is_dir():
+            raise ScaffoldError(f"{root} exists and is not a repository made here; choose another name")
+        if (root / request.repo / request.package).exists():
+            raise ScaffoldError(f"{root} already has a package {request.package}; remove it or choose another name")
     seen: set[str] = set()
     for parameter in request.parameters:
         if parameter.name in seen:
@@ -368,29 +372,41 @@ def _contract_yaml(request: Request) -> str:
     return "\n".join(lines)
 
 
-def new_repository(request: Request) -> Path:
-    """Write the repository and check it with the same loader relay uses.
+def _write_package(request: Request, root: Path) -> Path:
+    package_dir = root / request.repo / request.package
+    package_dir.mkdir()
+    shutil.copyfile(request.script, package_dir / request.script.name)
+    (package_dir / "pkg.py").write_text(_pkg_py(request), encoding="utf-8", newline="\n")
+    (package_dir / "contract.yaml").write_text(_contract_yaml(request), encoding="utf-8", newline="\n")
+    for name in ("progress.py", "artifacts.py"):
+        text = (REPO_PACKAGES_DIR / "gray_scott" / name).read_text(encoding="utf-8")
+        (package_dir / name).write_text(text.replace(SOURCE_NAME, request.repo), encoding="utf-8", newline="\n")
+    return package_dir
 
-    Returns the repository's root. Raises :class:`ScaffoldError` for a request that cannot
-    become a package, before anything is written; a repository that fails its own check is
-    removed and the check's reason raised.
+
+def new_repository(request: Request) -> Path:
+    """Write the package, in a new repository or in one made here before, and check it.
+
+    A repository of that name that this command made takes the package beside its others,
+    so several scripts of one piece of work share a repository. The result is checked with
+    the same loader relay uses. Returns the repository's root. Raises
+    :class:`ScaffoldError` for a request that cannot become a package, before anything is
+    written; a package that fails its own check is removed (with the repository, when this
+    call made it) and the check's reason raised.
     """
 
     _check(request)
     root = request.dest / request.repo
-    root.mkdir(parents=True)
+    made_here = not root.exists()
+    if made_here:
+        root.mkdir(parents=True)
+    package_dir = root / request.repo / request.package
     try:
-        _copy_shared(request, root)
-        package_dir = root / request.repo / request.package
-        package_dir.mkdir()
-        shutil.copyfile(request.script, package_dir / request.script.name)
-        (package_dir / "pkg.py").write_text(_pkg_py(request), encoding="utf-8", newline="\n")
-        (package_dir / "contract.yaml").write_text(_contract_yaml(request), encoding="utf-8", newline="\n")
-        for name in ("progress.py", "artifacts.py"):
-            text = (REPO_PACKAGES_DIR / "gray_scott" / name).read_text(encoding="utf-8")
-            (package_dir / name).write_text(text.replace(SOURCE_NAME, request.repo), encoding="utf-8", newline="\n")
+        if made_here:
+            _copy_shared(request, root)
+        package_dir = _write_package(request, root)
         load_contract(package_dir)
     except Exception:
-        shutil.rmtree(root, ignore_errors=True)
+        shutil.rmtree(root if made_here else package_dir, ignore_errors=True)
         raise
     return root

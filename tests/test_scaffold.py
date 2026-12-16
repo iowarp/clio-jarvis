@@ -10,7 +10,7 @@ import pytest
 import yaml
 
 from clio_jarvis.__main__ import main
-from clio_jarvis._contract.spec import load_contract
+from clio_jarvis._contract.spec import ContractError, load_contract
 from clio_jarvis.scaffold import Parameter, Request, ScaffoldError, new_repository, parse_parameter
 
 SCRIPT = """\
@@ -129,12 +129,47 @@ def test_a_request_that_cannot_be_a_package_writes_nothing(tmp_path, changes, re
     assert list((tmp_path / "out").iterdir()) == []
 
 
-def test_a_missing_script_and_an_existing_repository_are_refused(tmp_path):
+def test_a_missing_script_and_a_taken_package_name_are_refused(tmp_path):
     with pytest.raises(ScaffoldError, match="is not a file"):
         new_repository(_request(tmp_path, script=tmp_path / "absent.py"))
     new_repository(_request(tmp_path))
-    with pytest.raises(ScaffoldError, match="exists"):
+    with pytest.raises(ScaffoldError, match="already has a package pore_sweep"):
         new_repository(_request(tmp_path))
+
+
+def test_a_repository_made_here_takes_another_package(tmp_path):
+    root = new_repository(_request(tmp_path))
+    digest = load_contract(root / "porosity_tools" / "pore_sweep").sha256
+    again = new_repository(_request(tmp_path, package="slice_view", parameters=(), outputs=("views/*.png",)))
+
+    assert again == root
+    assert load_contract(root / "porosity_tools" / "slice_view").pkg_type == "porosity_tools.slice_view"
+    assert load_contract(root / "porosity_tools" / "pore_sweep").pkg_type == "porosity_tools.pore_sweep"
+    assert digest  # the first package is still a package relay can check
+
+
+def test_a_folder_this_command_did_not_make_is_never_written_into(tmp_path):
+    request = _request(tmp_path)
+    foreign = request.dest / request.repo
+    foreign.mkdir(parents=True)
+    (foreign / "notes.txt").write_text("mine", encoding="utf-8")
+    with pytest.raises(ScaffoldError, match="not a repository made here"):
+        new_repository(request)
+    assert [path.name for path in foreign.iterdir()] == ["notes.txt"]
+
+
+def test_a_second_package_that_fails_its_check_leaves_the_first_alone(tmp_path, monkeypatch):
+    root = new_repository(_request(tmp_path))
+    from clio_jarvis import scaffold
+
+    def refuse(_path):
+        raise ContractError("slice_view", "outputs", "is malformed")
+
+    monkeypatch.setattr(scaffold, "load_contract", refuse)
+    with pytest.raises(ContractError):
+        new_repository(_request(tmp_path, package="slice_view"))
+    assert (root / "porosity_tools" / "pore_sweep" / "pkg.py").is_file()
+    assert not (root / "porosity_tools" / "slice_view").exists()
 
 
 def test_the_command_reports_the_repository_or_the_refusal(tmp_path, capsys):
@@ -150,4 +185,4 @@ def test_the_command_reports_the_repository_or_the_refusal(tmp_path, capsys):
     )  # a script with no requirements still states an install
 
     assert main([*arguments, "--param", "sigma=1.5"]) == 1
-    assert capsys.readouterr().out.startswith("REFUSED: ")
+    assert capsys.readouterr().out.startswith("REFUSED: ")  # the package name is taken
