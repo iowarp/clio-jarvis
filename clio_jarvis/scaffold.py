@@ -193,7 +193,6 @@ from __future__ import annotations
 
 import json
 import os
-import shutil
 import subprocess
 import sys
 import time
@@ -233,10 +232,11 @@ class {_class_name(request.package)}(Application):
         config["run_dir"] = str(run_dir)
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / RESULT_NAME).unlink(missing_ok=True)
-        env_path = str((self.mod_env or {{}}).get("PATH") or os.environ.get("PATH", ""))
-        # JARVIS's pip installer runs `python3 -m pip install`; the script runs under that
-        # same python3, so what the install step put there is what the script imports.
-        command = [shutil.which("python3", path=env_path) or sys.executable, str(SCRIPT)]
+        venv = str((self.mod_env or {{}}).get("VIRTUAL_ENV") or (self.env or {{}}).get("VIRTUAL_ENV") or "")
+        # JARVIS installs the pip requirements into an environment of the pipeline's own
+        # and names it in VIRTUAL_ENV; the script runs under that environment's Python.
+        python = Path(venv) / "bin" / "python" if venv else None
+        command = [str(python) if python and python.exists() else sys.executable, str(SCRIPT)]
         for name in PARAMETERS:
             command += [f"--{{name}}", str(config[name])]
         command += ["--out", str(run_dir)]
