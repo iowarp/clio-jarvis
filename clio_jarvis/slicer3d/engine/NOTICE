@@ -1,0 +1,11 @@
+The engine of clio-kit's slicer3d MCP server, vendored.
+
+__init__.py, main.py, scene.py, memory.py and volume_file.py are copied
+unchanged from clio-kit, mcp-servers/slicer3d/src/slicer3d_mcp/engine/, at
+slicer3d 1.0.0 (commit 1583a1d). clio-kit is BSD-3-Clause, Copyright (c) 2025,
+Gnosis Research Center, Illinois Institute of Technology.
+
+They must stay byte-identical to that source, so the engine this package
+serves is the one clio-kit's server expects: tests/test_contract.py pins each
+file's SHA-256. To take a newer engine, copy the five files again, update the
+digests and this note, and the pinned install_query in ../pkg.py with them.

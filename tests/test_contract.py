@@ -2,8 +2,10 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
+import shlex
 import shutil
 import signal
 import subprocess
@@ -31,7 +33,7 @@ CONFIG = {"shared_dir": "/s", "private_dir": "/p"}
 
 
 def test_packages_are_found():
-    assert {"gray_scott", "gromacs", "lammps", "pvserver", "warpx", "wrf"} <= set(PACKAGES)
+    assert {"gray_scott", "gromacs", "lammps", "pvserver", "slicer3d", "warpx", "wrf"} <= set(PACKAGES)
 
 
 def test_the_digest_covers_the_repositorys_pyproject(tmp_path):
@@ -276,9 +278,21 @@ def test_gray_scott_progress_from_stdout():
     assert [c["visible_steps"] for c in clio] == [0, 1, 2]
     assert all(c["expected_steps"] == 3 for c in clio)
     assert clio[0]["view"]["path"] == "/s/run/gs.bp"
+    # The contract declares a done line, so exit 0 completes the run only once it was printed.
+    adapter.observe_progress("Rank 0 - ET 5321 - milliseconds\n")
     final = adapter.finalize_progress_for_exit(0)
     assert final[-1].state.value == "completed"
     assert final[-1].metadata["clio"]["view"]["growing"] is False
+
+
+def test_gray_scott_exit_zero_without_its_done_line_is_unfinished():
+    from clio_jarvis._contract.runtime import progress_adapter
+
+    adapter = progress_adapter(REPO_PACKAGES_DIR / "gray_scott", _context("gray_scott", steps=60, plotgap=20))
+    adapter.observe_progress("Simulation at step 20 writing output step     1\n")
+    final = adapter.finalize_progress_for_exit(0)
+    assert final[-1].state.value == "failed"
+    assert final[-1].metadata["completion_signal"] == "missing_done_pattern"
 
 
 def test_revealing_lists_the_parent_until_the_output_shows(tmp_path, monkeypatch):
@@ -887,9 +901,14 @@ def test_the_menu_is_the_install(package):
     contract = load_contract(REPO_PACKAGES_DIR / package)
     defaults = contract.defaults()
     described = contract.describe({}, {**CONFIG, "pkg_dir": str(contract.pkg_dir)})["install"]
-    assert described["method"] == defaults["install_method"] == "spack"
+    # slicer3d is Python wheels with no MPI, so pip builds its venv; the rest reuse the site's Spack.
+    method = "pip" if package == "slicer3d" else "spack"
+    assert described["method"] == defaults["install_method"] == method
     assert described["query"] == defaults["install_query"]
-    assert described["repos"] == defaults["install_repos"]
+    if method == "spack":
+        assert described["repos"] == defaults["install_repos"]
+    else:
+        assert "repos" not in described and "install_repos" not in defaults
     assert "alternatives" not in described
 
 
@@ -954,3 +973,290 @@ def test_malformed_install_is_refused(entries, tmp_path, monkeypatch):
     with pytest.raises(ContractError) as caught:
         load_contract(_with_install("pvserver", tmp_path, monkeypatch, entries))
     assert caught.value.part == "install"
+
+
+# -- slicer3d ---------------------------------------------------------------------------
+
+#: clio-kit slicer3d 1.0.0 (commit 1583a1d), mcp-servers/slicer3d/src/slicer3d_mcp/engine/.
+SLICER3D_ENGINE_SHA256 = {
+    "__init__.py": "192e778fb52b38bc90a295f76e544fcd453bad259cff1f148272189f07a34b3f",
+    "main.py": "d9f51b0b89d776e4f3b5c5a9bbe2b345ef1a768cc95bda72b5fe95a64eed0b56",
+    "memory.py": "beaf780c57ae14fe0eb7c94c83608483515acf10a4581b5106c2bc5af1d63a3e",
+    "scene.py": "f5f994152d5f4db92d1cc51b25d360d131c028f95244759801cba8af66cbbbba",
+    "volume_file.py": "c9c5de450d563dab712a33650f6b08e8c0c479172943624a1a33298c6f150068",
+}
+
+
+def test_slicer3d_engine_is_the_vendored_copy():
+    """The engine files stay byte-identical to clio-kit's; see engine/NOTICE before changing a digest."""
+    engine = REPO_PACKAGES_DIR / "slicer3d" / "engine"
+    assert {path.name: spec.file_sha256(path) for path in engine.glob("*.py")} == SLICER3D_ENGINE_SHA256
+    assert "1583a1d" in (engine / "NOTICE").read_text(encoding="utf-8")
+
+
+def test_slicer3d_installs_with_pip_at_the_pinned_versions():
+    contract = load_contract(REPO_PACKAGES_DIR / "slicer3d")
+    assert contract.install_options() == [
+        {"method": "pip", "query": "trame-slicer[standalone]==2.1.1 slicer-core==5.11.0.6"}
+    ]
+    assert contract.kind == "service" and contract.resources(contract.defaults())["process_count"] == 1
+
+
+def test_slicer3d_token_is_declared_as_protected_endpoint_data(tmp_path):
+    from clio_jarvis._contract.runtime import progress_adapter
+
+    context = _context("slicer3d", port=0)
+    adapter = progress_adapter(REPO_PACKAGES_DIR / "slicer3d", context)
+    (ready,) = adapter.observe_progress("clio-slicer3d ready port=40321\n")
+    port = ready.metadata["clio"]["service"]["ports"][0]
+    assert ready.state.value == "ready" and port["port"] == 40321 and port["bind"] == "127.0.0.1"
+    assert port["health"] == {"kind": "http-get", "path": "/clio/health", "note": port["health"]["note"]}
+    # The ready event says where the token is, never the token.
+    assert port["protection"]["bind"] == "loopback"
+    assert port["protection"]["token"] == {"scheme": "bearer", "record": "/s/slicer3d/slicer3d-endpoint.json"}
+    assert ready.metadata["clio"]["service"]["stop"]["writes"] == "/s/slicer3d/slicer3d-stop.json"
+
+    pkg_dir = _copy("slicer3d", tmp_path)
+    path = pkg_dir / "contract.yaml"
+    data = yaml.safe_load(path.read_text(encoding="utf-8"))
+    data["service"]["ports"][0]["protection"]["token"]["record"] = "{nowhere}/endpoint.json"
+    path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
+    with pytest.raises(ContractError, match="token record") as caught:
+        load_contract(pkg_dir)
+    assert caught.value.part == "service"
+
+
+# Stands in for the engine: the token from stdin, a health route behind it, the ready record,
+# and on SIGTERM a stop record naming a scene, as engine/main.py does.
+FAKE_SLICER3D_ENGINE = r"""
+import argparse, http.server, json, os, signal, sys, threading
+parser = argparse.ArgumentParser()
+for name in ("--record", "--scene-dir", "--host", "--port", "--autosave-seconds"):
+    parser.add_argument(name)
+parser.add_argument("--follow-stdin", action="store_true")
+args = parser.parse_args()
+token = sys.stdin.readline().strip()
+if os.environ.get("FAKE_ENGINE_FAILS"):
+    sys.exit("fake engine: no libEGL.so.1")
+seen = {"argv": sys.argv, "display": os.environ.get("DISPLAY")}
+for name in ("LD_LIBRARY_PATH", "__EGL_VENDOR_LIBRARY_DIRS", "LIBGL_DRIVERS_PATH", "XDG_RUNTIME_DIR"):
+    seen[name] = os.environ.get(name)
+seen["runtime_dir_writable"] = os.access(os.environ.get("XDG_RUNTIME_DIR") or "/nonexistent", os.W_OK)
+json.dump(seen, open(args.record + ".seen", "w"))
+
+class Health(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200 if self.headers.get("Authorization") == "Bearer " + token else 401)
+        self.end_headers()
+    def log_message(self, *_):
+        pass
+
+server = http.server.HTTPServer((args.host, int(args.port)), Health)
+
+def stop(*_):
+    scene = os.path.join(args.scene_dir, "scene.mrb")
+    os.makedirs(args.scene_dir, exist_ok=True)
+    open(scene, "w").write("scene")
+    json.dump({"scene_file": scene}, open(args.record + ".stop", "w"))
+    threading.Thread(target=server.shutdown).start()
+
+signal.signal(signal.SIGTERM, stop)
+json.dump({"pid": os.getpid(), "port": int(args.port)}, open(args.record, "w"))
+print("clio-slicer3d ready port=" + args.port, flush=True)
+server.serve_forever()
+"""
+
+
+def _fake_engine_python(tmp_path: Path) -> Path:
+    """A 'python' that runs the fake engine instead of the script it is given."""
+    fake = tmp_path / "fake_engine.py"
+    fake.write_text(FAKE_SLICER3D_ENGINE, encoding="utf-8")
+    python = tmp_path / "python"
+    # "-c" is the supervisor's renderer probe: it loads, unless FAKE_NO_EGL says the node has no libEGL.
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-c" ]; then\n'
+        '  [ -z "$FAKE_NO_EGL" ] && exit 0\n'
+        '  echo "OSError: libEGL.so.1: cannot open shared object file: No such file or directory" >&2; exit 1\n'
+        "fi\n"
+        f'shift\nexec {shlex.quote(sys.executable)} {shlex.quote(str(fake))} "$@"\n',
+        encoding="utf-8",
+    )
+    python.chmod(0o755)
+    return python
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake engine's python is a shell script")
+def test_slicer3d_supervisor_reports_the_endpoint_and_keeps_the_token_private(tmp_path):
+    from jarvis_cd.service_runtime import ServiceRuntimeStore
+
+    state, runtime = tmp_path / "state", tmp_path / "runtimes" / "slicer3d.jsonl"
+    env = {
+        **os.environ, "DISPLAY": ":77", "JARVIS_EXECUTION_ID": "exec-slicer3d", "JARVIS_PACKAGE_ID": "slicer3d",
+        "JARVIS_PACKAGE_NAME": "clio_jarvis.slicer3d", "JARVIS_SERVICE_RUNTIME_PATH": str(runtime),
+    }
+    process = subprocess.Popen(
+        [sys.executable, str(REPO_PACKAGES_DIR / "slicer3d" / "supervisor.py"), "--state-dir", str(state),
+         "--python", str(_fake_engine_python(tmp_path))],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+    )
+    try:
+        line = process.stdout.readline().strip()
+        ready = json.loads((state / "slicer3d-ready.json").read_text())
+        assert line == f"clio-slicer3d ready port={ready['port']}"
+        record = state / "slicer3d-endpoint.json"
+        endpoint = json.loads(record.read_text())
+        token = endpoint["token"]
+        assert record.stat().st_mode & 0o777 == 0o600 and ready["endpoint_record"] == str(record)
+        assert endpoint == {"address": f"127.0.0.1:{ready['port']}", "token": token, "where": ready["host"]}
+        assert ready["token_sha256"] == hashlib.sha256(token.encode()).hexdigest()
+        # No display for the engine, and the token on no command line: it came on stdin.
+        seen = json.loads((state / "engine.json.seen").read_text())
+        assert seen["display"] is None and token not in " ".join(seen["argv"]) and "--follow-stdin" in seen["argv"]
+        process.send_signal(signal.SIGTERM)
+        rest = process.communicate(timeout=30)[0]
+    finally:
+        if process.poll() is None:
+            process.kill()
+    assert process.returncode == 0
+    stop = json.loads((state / "slicer3d-stop.json").read_text())
+    assert (stop["schema"], stop["reason"], stop["signal"], stop["port"]) == ("clio.service-stop.v1", "signal", "SIGTERM", ready["port"])
+    assert stop["scene_file"] == str(state / "scene" / "scene.mrb") and stop["scene_saved"] is True
+    assert not record.exists() and not (state / "slicer3d-supervisor.pid").exists()
+    # The token is in jarvis-cd's owner-private store and nowhere a person or a log reads.
+    reports = ServiceRuntimeStore(runtime).read_all()
+    assert [report.lifecycle.value for report in reports] == ["starting", "ready", "stopping", "stopped"]
+    assert {(report.host, report.port, report.protocol.value) for report in reports} == {(ready["host"], ready["port"], "http")}
+    assert reports[-1].authorization.token_sha256 == ready["token_sha256"]
+    public = line + rest + "".join(report.to_json() for report in reports)
+    public += "".join(path.read_text() for path in state.iterdir() if path.is_file())
+    assert token not in public and token in runtime.read_text() and runtime.stat().st_mode & 0o777 == 0o600
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake engine's python is a shell script")
+def test_slicer3d_supervisor_fails_a_start_whose_engine_exits(tmp_path):
+    state = tmp_path / "state"
+    done = subprocess.run(
+        [sys.executable, str(REPO_PACKAGES_DIR / "slicer3d" / "supervisor.py"), "--state-dir", str(state),
+         "--python", str(_fake_engine_python(tmp_path))],
+        capture_output=True, text=True, timeout=30, env={**os.environ, "FAKE_ENGINE_FAILS": "1"},
+    )
+    stop = json.loads((state / "slicer3d-stop.json").read_text())
+    assert done.returncode == 1 and "clio-slicer3d stopped reason=failed-to-start" in done.stdout
+    assert stop["reason"] == "failed-to-start" and stop["ready_at"] is None
+    assert stop["evidence"] == ["fake engine: no libEGL.so.1"]
+    assert not (state / "slicer3d-ready.json").exists() and not (state / "slicer3d-endpoint.json").exists()
+
+
+def _load_slicer3d_supervisor():
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location(
+        "clio_jarvis_slicer3d_supervisor", REPO_PACKAGES_DIR / "slicer3d" / "supervisor.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_slicer3d_renderer_dir_comes_before_the_nodes_own_libraries(tmp_path):
+    supervisor = _load_slicer3d_supervisor()
+    renderer = tmp_path / "renderer"
+    (renderer / "lib" / "dri").mkdir(parents=True)
+    (renderer / "share" / "glvnd" / "egl_vendor.d").mkdir(parents=True)
+    plain = supervisor.engine_environment({"DISPLAY": ":1", "LD_LIBRARY_PATH": "/site/lib"})
+    assert plain == {"LD_LIBRARY_PATH": "/site/lib"}
+    with_renderer = supervisor.engine_environment(
+        {"DISPLAY": ":1", "LD_LIBRARY_PATH": "/site/lib"}, renderer_dir=str(renderer), runtime_dir="/run/mine"
+    )
+    assert with_renderer == {
+        "LD_LIBRARY_PATH": f"{renderer / 'lib'}{os.pathsep}/site/lib",
+        "__EGL_VENDOR_LIBRARY_DIRS": str(renderer / "share" / "glvnd" / "egl_vendor.d"),
+        "LIBGL_DRIVERS_PATH": str(renderer / "lib" / "dri"),
+        "XDG_RUNTIME_DIR": "/run/mine",
+    }
+    # A renderer with only lib/ sets only the library path.
+    bare = tmp_path / "bare"
+    (bare / "lib").mkdir(parents=True)
+    assert supervisor.renderer_environment(str(bare)) == {"LD_LIBRARY_PATH": str(bare / "lib")}
+
+
+def test_slicer3d_runtime_dir_is_made_only_when_the_environment_has_none(tmp_path):
+    supervisor = _load_slicer3d_supervisor()
+    assert supervisor.make_runtime_dir(tmp_path, {"XDG_RUNTIME_DIR": str(tmp_path)}) is None
+    made = supervisor.make_runtime_dir(tmp_path, {"XDG_RUNTIME_DIR": str(tmp_path / "gone")})
+    try:
+        assert made and Path(made).is_dir() and os.access(made, os.W_OK)
+        if os.name != "nt":
+            assert Path(made).stat().st_mode & 0o777 == 0o700
+    finally:
+        shutil.rmtree(made, ignore_errors=True)
+
+
+@pytest.mark.skipif(os.name == "nt", reason="the fake engine's python is a shell script")
+def test_slicer3d_supervisor_gives_the_engine_the_renderer_and_a_runtime_dir(tmp_path):
+    state, renderer = tmp_path / "state", tmp_path / "renderer"
+    (renderer / "lib" / "dri").mkdir(parents=True)
+    (renderer / "share" / "glvnd" / "egl_vendor.d").mkdir(parents=True)
+    env = {key: value for key, value in os.environ.items() if not key.startswith("JARVIS_")}
+    env["XDG_RUNTIME_DIR"] = str(tmp_path / "no-such-runtime-dir")
+    process = subprocess.Popen(
+        [sys.executable, str(REPO_PACKAGES_DIR / "slicer3d" / "supervisor.py"), "--state-dir", str(state),
+         "--python", str(_fake_engine_python(tmp_path)), "--renderer-dir", str(renderer)],
+        stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env,
+    )
+    try:
+        assert process.stdout.readline().startswith("clio-slicer3d ready port=")
+        seen = json.loads((state / "engine.json.seen").read_text())
+        ready = json.loads((state / "slicer3d-ready.json").read_text())
+        assert seen["LD_LIBRARY_PATH"].split(os.pathsep)[0] == str(renderer / "lib")
+        assert seen["__EGL_VENDOR_LIBRARY_DIRS"] == str(renderer / "share" / "glvnd" / "egl_vendor.d")
+        assert seen["LIBGL_DRIVERS_PATH"] == str(renderer / "lib" / "dri")
+        runtime_dir = seen["XDG_RUNTIME_DIR"]
+        assert runtime_dir != env["XDG_RUNTIME_DIR"] and seen["runtime_dir_writable"] is True
+        assert ready["renderer_dir"] == str(renderer)
+        process.send_signal(signal.SIGTERM)
+        process.communicate(timeout=30)
+    finally:
+        if process.poll() is None:
+            process.kill()
+    assert process.returncode == 0
+    # The private runtime directory lasts as long as the engine.
+    assert not Path(runtime_dir).exists()
+
+
+@pytest.mark.skipif(not sys.platform.startswith("linux"), reason="the renderer probe is Linux's")
+def test_slicer3d_supervisor_fails_typed_on_a_node_with_no_renderer(tmp_path):
+    state = tmp_path / "state"
+    env = {key: value for key, value in os.environ.items() if not key.startswith("JARVIS_")}
+    result = subprocess.run(
+        [sys.executable, str(REPO_PACKAGES_DIR / "slicer3d" / "supervisor.py"), "--state-dir", str(state),
+         "--python", str(_fake_engine_python(tmp_path))],
+        capture_output=True, text=True, env={**env, "FAKE_NO_EGL": "1"}, timeout=60,
+    )
+    assert result.returncode == 1 and "clio-slicer3d stopped reason=failed-to-start" in result.stdout
+    stop = json.loads((state / "slicer3d-stop.json").read_text())
+    assert stop["reason"] == "failed-to-start" and stop["cause"]["code"] == "no_renderer"
+    assert "libEGL.so.1" in stop["cause"]["detail"] and "renderer_dir" in stop["cause"]["remedy"]
+    assert any("no_renderer" in line for line in stop["evidence"])
+    # Nothing was launched: the engine never saw its arguments.
+    assert not (state / "engine.json.seen").exists() and not (state / "slicer3d-ready.json").exists()
+
+
+def test_slicer3d_renderer_dir_is_a_reviewed_parameter():
+    contract = load_contract(REPO_PACKAGES_DIR / "slicer3d")
+    assert "renderer_dir" in contract.data["parameters"]["review"]
+    assert contract.defaults()["renderer_dir"] == ""
+
+
+def test_slicer3d_endpoint_record_names_the_port_relay_forwards_to():
+    supervisor = _load_slicer3d_supervisor()
+    on_node = supervisor.endpoint_record(55557, "t" * 64, "node07", {})
+    assert on_node == {"address": "127.0.0.1:55557", "token": "t" * 64, "where": "node07"}
+    served = supervisor.endpoint_record(55557, "t" * 64, "node07", {"CLIO_RELAY_LOCAL_PORT_ENGINE": "49400"})
+    assert served == {
+        "address": "127.0.0.1:49400", "token": "t" * 64, "where": "node07",
+        "node_address": "127.0.0.1:55557", "forwarded_by": "clio-relay",
+    }
+    for bad in ("", "0", "70000", "port"):
+        assert supervisor.endpoint_record(1, "t", "n", {"CLIO_RELAY_LOCAL_PORT_ENGINE": bad})["address"] == "127.0.0.1:1"

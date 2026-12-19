@@ -614,6 +614,13 @@ class Contract:
                     },
                 }
             )
+            token = port["protection"].get("token")
+            if token:
+                # Where the token is, never the token: the service alone writes that file.
+                try:
+                    ports[-1]["protection"]["token"] = {**token, "record": render(token["record"], config)}
+                except KeyError:
+                    pass
         stop = dict(spec["stop"])
         try:
             stop["writes"] = render(stop["writes"], config)
@@ -890,6 +897,9 @@ def _check_semantics(contract: Contract) -> None:
     if "service" in data:
         for port in data["service"]["ports"]:
             need("service", value_params(port["port"]) | value_params(port.get("bind")), f"port {port['name']!r}")
+            token = port["protection"].get("token")
+            if token:
+                need("service", template_fields(token["record"]), f"port {port['name']!r} token record")
         need("service", template_fields(data["service"]["stop"]["writes"]), "stop.writes")
 
     for template in data["provenance"]["inputs"]:
