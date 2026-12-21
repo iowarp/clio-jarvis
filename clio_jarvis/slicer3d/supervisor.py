@@ -338,9 +338,12 @@ if importlib.util.find_spec("vtkmodules.vtkRenderingCore") is not None:
     import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
     rw = vtkRenderWindow()
     rw.SetOffScreenRendering(1)
+    rw.SetSize(64, 64)
+    rw.Render()
     caps = rw.ReportCapabilities() or ""
     if "OpenGL vendor string:" not in caps:
         raise RuntimeError(caps.strip() or f"{rw.GetClassName()} initialized no OpenGL context")
+    rw.Finalize()
 """
 
 
@@ -413,6 +416,7 @@ def resolve_renderer(
             return osmesa_env, None, "osmesa", None
         osmesa_errors.append(f"{library}: {missing}")
 
+    site_errors: list[str] = []
     for prefix in site_renderer_prefixes(base_values):
         for lib_dir, backend, library in renderer_candidates(prefix):
             env = engine_environment(
@@ -422,10 +426,12 @@ def resolve_renderer(
                 backend=backend,
                 lib_dir=lib_dir,
             )
-            if renderer_missing(python, env, library) is None:
+            missing = renderer_missing(python, env, library)
+            if missing is None:
                 return env, prefix, backend, None
+            site_errors.append(f"{prefix} ({library}): {missing}")
 
-    detail = f"{EGL_LIBRARY}: {egl_missing}; " + "; ".join(osmesa_errors)
+    detail = "; ".join([f"{EGL_LIBRARY}: {egl_missing}", *osmesa_errors, *site_errors])
     return egl_env, None, None, detail
 
 

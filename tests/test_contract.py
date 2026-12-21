@@ -1010,6 +1010,15 @@ def test_slicer3d_resolves_osmesa_from_renderer_dir_and_site_catalog(tmp_path, m
     assert chosen_dir == str(mesa_prefix)
     assert chosen_backend == "osmesa"
     assert resolved_env["VTK_DEFAULT_OPENGL_WINDOW"] == "vtkOSOpenGLRenderWindow"
+    assert supervisor._RENDERER_PROBE.index("rw.Render()") < supervisor._RENDERER_PROBE.index("rw.ReportCapabilities()")
+
+    monkeypatch.setattr(supervisor, "renderer_missing", lambda _py, _env, lib=supervisor.EGL_LIBRARY: f"{lib} failed")
+    _env, failed_dir, failed_backend, failed_detail = supervisor.resolve_renderer(
+        sys.executable,
+        {"JARVIS_SITE_INSTALLED": str(catalog)},
+    )
+    assert failed_dir is None and failed_backend is None
+    assert failed_detail is not None and str(mesa_prefix) in failed_detail
 
 
 
