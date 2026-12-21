@@ -82,7 +82,7 @@ progress:
   announces: before-write
   output: fields
   total: {div: [steps, plotgap]}
-  done_pattern: '^Rank 0 - ET \d+ - milliseconds'
+  done_pattern: '^(?:Rank 0 - ET \d+ - milliseconds|clio-gray-scott result \{"status": "ok")'
 
 provenance:
   inputs:
