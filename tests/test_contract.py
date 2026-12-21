@@ -278,18 +278,18 @@ def test_gray_scott_progress_from_stdout():
     assert [c["visible_steps"] for c in clio] == [0, 1, 2]
     assert all(c["expected_steps"] == 3 for c in clio)
     assert clio[0]["view"]["path"] == "/s/run/gs.bp"
-    # The contract declares a done line, so exit 0 completes the run only once it was printed.
-    adapter.observe_progress("Rank 0 - ET 5321 - milliseconds\n")
+    # Upstream ADIOS2 v2.10.2 gray-scott prints no completion banner, so exit 0 completes the run.
     final = adapter.finalize_progress_for_exit(0)
     assert final[-1].state.value == "completed"
+    assert final[-1].metadata["completion_signal"] == "process_exit_zero"
     assert final[-1].metadata["clio"]["view"]["growing"] is False
 
 
-def test_gray_scott_exit_zero_without_its_done_line_is_unfinished():
+def test_declared_done_pattern_exit_zero_without_done_line_is_unfinished():
     from clio_jarvis._contract.runtime import progress_adapter
 
-    adapter = progress_adapter(REPO_PACKAGES_DIR / "gray_scott", _context("gray_scott", steps=60, plotgap=20))
-    adapter.observe_progress("Simulation at step 20 writing output step     1\n")
+    adapter = progress_adapter(REPO_PACKAGES_DIR / "lammps", _context("lammps", steps=60, dump_interval=20))
+    adapter.observe_progress("clio-lammps frame 1 of 4\n")
     final = adapter.finalize_progress_for_exit(0)
     assert final[-1].state.value == "failed"
     assert final[-1].metadata["completion_signal"] == "missing_done_pattern"

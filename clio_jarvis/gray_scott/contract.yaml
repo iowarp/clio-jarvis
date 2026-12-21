@@ -78,11 +78,11 @@ outputs:
 progress:
   unit: step
   # "Simulation at step 300 writing output step     2" is printed before step 2 is written.
+  # Upstream ADIOS2 v2.10.2 gray-scott prints no banner after the final step write before MPI_Finalize.
   step_pattern: '^Simulation at step\s+(?P<sim_step>\d+)\s+writing output step\s+(?P<step>\d+)\s*$'
   announces: before-write
   output: fields
   total: {div: [steps, plotgap]}
-  done_pattern: '^Rank 0 - ET \d+ - milliseconds'
 
 provenance:
   inputs:
