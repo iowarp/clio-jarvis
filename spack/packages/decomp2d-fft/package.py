@@ -80,6 +80,31 @@ FINDFFTW_DOWNLOAD = re.compile(
     re.S,
 )
 
+# 2DECOMP&FFT v2.0.4 allocates varsingle(starts(i):(starts(i)+subsizes(i))) —
+# subsizes(i)+1 elements per axis instead of subsizes(i) — shifting MPI-IO
+# reduced-precision reads/writes by one element per pencil slice and causing
+# periodic striping at Δy = yly / p_row.
+VARSINGLE_READ_OLD = (
+    "            allocate (varsingle(starts(1):(starts(1)+subsizes(1)), &\n"
+    "                                starts(2):(starts(2)+subsizes(2)), &\n"
+    "                                starts(3):(starts(3)+subsizes(3))))\n"
+)
+VARSINGLE_READ_NEW = (
+    "            allocate (varsingle(starts(1):(starts(1)+subsizes(1)-1), &\n"
+    "                                starts(2):(starts(2)+subsizes(2)-1), &\n"
+    "                                starts(3):(starts(3)+subsizes(3)-1)))\n"
+)
+VARSINGLE_WRITE_OLD = (
+    "         allocate (varsingle(starts(1):(starts(1)+subsizes(1)), &\n"
+    "                             starts(2):(starts(2)+subsizes(2)), &\n"
+    "                             starts(3):(starts(3)+subsizes(3))))\n"
+)
+VARSINGLE_WRITE_NEW = (
+    "         allocate (varsingle(starts(1):(starts(1)+subsizes(1)-1), &\n"
+    "                             starts(2):(starts(2)+subsizes(2)-1), &\n"
+    "                             starts(3):(starts(3)+subsizes(3)-1)))\n"
+)
+
 
 def replace_once(path, old, new):
     with open(path) as handle:
@@ -158,6 +183,8 @@ class Decomp2dFft(CMakePackage):
 
     def patch(self):
         io_f90 = join_path("src", "io.f90")
+        replace_once(io_f90, VARSINGLE_READ_OLD, VARSINGLE_READ_NEW)
+        replace_once(io_f90, VARSINGLE_WRITE_OLD, VARSINGLE_WRITE_NEW)
         if self.spec.satisfies("io=adios2"):
             replace_once(io_f90, BP5_EXT_OLD, BP5_EXT_NEW)
             replace_once(io_f90, UNKNOWN_ENGINE, '         ext = ""\n')
