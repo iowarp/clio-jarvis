@@ -958,6 +958,61 @@ def test_package_managers_never_name_an_mpi(query, tmp_path, monkeypatch):
     assert caught.value.part == "install"
 
 
+def test_slicer3d_resolves_osmesa_from_renderer_dir_and_site_catalog(tmp_path, monkeypatch):
+    from clio_jarvis.slicer3d import supervisor
+
+    mesa_prefix = tmp_path / "spack-mesa"
+    (mesa_prefix / "lib").mkdir(parents=True)
+    (mesa_prefix / "lib" / "libOSMesa.so.8").write_bytes(b"")
+
+    candidates = supervisor.renderer_candidates(str(mesa_prefix))
+    assert candidates == [(mesa_prefix / "lib", "osmesa", "libOSMesa.so.8")]
+
+    env = supervisor.engine_environment(
+        {"DISPLAY": ":99", "LD_LIBRARY_PATH": "/base/lib"},
+        renderer_dir=str(mesa_prefix),
+        backend="osmesa",
+    )
+    assert "DISPLAY" not in env
+    assert env["VTK_DEFAULT_OPENGL_WINDOW"] == "vtkOSOpenGLRenderWindow"
+    assert env["LD_LIBRARY_PATH"] == f"{mesa_prefix / 'lib'}{os.pathsep}/base/lib"
+
+    catalog = tmp_path / "jarvis-cd" / "site" / "installed.jsonl"
+    catalog.parent.mkdir(parents=True)
+    old_osmesa = tmp_path / "spack-osmesa-old"
+    (old_osmesa / "lib").mkdir(parents=True)
+    (old_osmesa / "lib" / "libOSMesa.so").write_bytes(b"")
+    catalog.write_text(
+        "\n".join([
+            json.dumps({"name": "osmesa", "version": "11.2.0", "prefix": str(old_osmesa)}),
+            json.dumps({"name": "mesa", "version": "23.3.6", "prefix": str(mesa_prefix)}),
+        ]) + "\n",
+        encoding="utf-8",
+    )
+    prefixes = supervisor.site_renderer_prefixes({"JARVIS_SITE_INSTALLED": str(catalog)})
+    assert prefixes == [str(mesa_prefix), str(old_osmesa)]
+
+    monkeypatch.setattr(supervisor.sys, "platform", "linux")
+    monkeypatch.setattr(
+        supervisor,
+        "renderer_missing",
+        lambda _py, candidate_env, lib=supervisor.EGL_LIBRARY: (
+            None
+            if lib == "libOSMesa.so.8" and str(mesa_prefix / "lib") in candidate_env.get("LD_LIBRARY_PATH", "")
+            else f"{lib}: missing"
+        ),
+    )
+    resolved_env, chosen_dir, chosen_backend, missing = supervisor.resolve_renderer(
+        sys.executable,
+        {"JARVIS_SITE_INSTALLED": str(catalog), "DISPLAY": ":1"},
+    )
+    assert missing is None
+    assert chosen_dir == str(mesa_prefix)
+    assert chosen_backend == "osmesa"
+    assert resolved_env["VTK_DEFAULT_OPENGL_WINDOW"] == "vtkOSOpenGLRenderWindow"
+
+
+
 @pytest.mark.parametrize(
     "entries",
     [

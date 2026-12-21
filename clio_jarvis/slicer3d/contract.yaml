@@ -12,10 +12,12 @@ summary: >-
   and files. Every request needs a bearer token the package makes on the
   node; it is reported only as protected endpoint data. A stop lets the engine
   save its scene first, and slicer3d-stop.json names the saved file.
-  The engine draws through libEGL.so.1 with no display; the install adds no
-  system libraries, so on nodes without one renderer_dir names a directory
-  that holds it (a conda environment with Mesa), and a start with none fails
-  with cause no_renderer and the remedy in slicer3d-stop.json.
+  The engine draws with no display through libEGL.so.1 or Mesa's offscreen
+  libOSMesa.so.8 (VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow); when the
+  base node image has neither, renderer_dir names a prefix that holds one or,
+  when empty, the supervisor uses an installed Mesa prefix from JARVIS's site
+  catalog, and a start with none fails with cause no_renderer and the remedy
+  in slicer3d-stop.json.
 
 parameters:
   required: [port]
