@@ -39,14 +39,16 @@ token as the bearer authority (the record carries its SHA-256; the token stays
 in jarvis-cd's owner-private store). Without one, only the standard library is
 needed.
 
-The engine draws with no display, through ``libEGL.so.1``. On a node that
-has none, ``--renderer-dir`` names a directory that does (a conda environment
-with Mesa: ``lib/libEGL.so.1``, ``share/glvnd/egl_vendor.d`` and ``lib/dri``),
-and the engine gets it on its library path. Mesa's software renderer keeps its
-buffers in an anonymous file under ``XDG_RUNTIME_DIR``; where the node gives
-none that can be written, the supervisor makes a private one for the engine's
-life. An engine Python that cannot load ``libEGL.so.1`` fails the start with
-cause ``no_renderer`` before anything is launched.
+The engine draws with no display, through ``libEGL.so.1`` or Mesa's offscreen
+``libOSMesa.so.8`` (``VTK_DEFAULT_OPENGL_WINDOW=vtkOSOpenGLRenderWindow``). On a
+node whose base image has neither, ``--renderer-dir`` names a prefix whose
+``lib/`` or ``lib64/`` holds one, or, when left empty, the supervisor searches
+the site's JARVIS ``installed.jsonl`` catalog for an installed ``mesa``,
+``libglvnd`` or ``osmesa`` prefix. Mesa's software renderer keeps its buffers
+in an anonymous file under ``XDG_RUNTIME_DIR``; where the node gives none that
+can be written, the supervisor makes a private one for the engine's life. An
+engine Python that cannot initialize either offscreen renderer fails the start
+with cause ``no_renderer`` before anything is launched.
 
 The start has no deadline of its own: loading 3D Slicer from a busy shared
 filesystem can take minutes, and jarvis-cd watches a background start for a
@@ -141,7 +143,10 @@ def engine_command(args: argparse.Namespace, port: int) -> list[str]:
     ]
 
 
-RENDERER_LIBRARY = "libEGL.so.1"
+EGL_LIBRARY = "libEGL.so.1"
+OSMESA_LIBRARIES = ("libOSMesa.so.8", "libOSMesa.so")
+OSMESA_WINDOW = "vtkOSOpenGLRenderWindow"
+RENDERER_LIBRARY = EGL_LIBRARY
 #: clio-relay's name for the loopback port it forwards the contract's ``engine`` port to.
 FORWARDED_PORT_ENV = "CLIO_RELAY_LOCAL_PORT_ENGINE"
 
@@ -162,17 +167,120 @@ def endpoint_record(port: int, token: str, host: str, environ: dict[str, str] | 
     return record
 
 
-def renderer_environment(renderer_dir: str) -> dict[str, str]:
-    """What puts a renderer kept in ``renderer_dir`` in front of the node's own (none without one)."""
+def renderer_candidates(renderer_dir: str) -> list[tuple[Path, str, str]]:
+    """Return ``(lib_dir, backend, library_name)`` candidates present under ``renderer_dir``."""
     if not renderer_dir:
-        return {}
+        return []
     root = Path(renderer_dir)
-    values = {"LD_LIBRARY_PATH": str(root / "lib")}
-    if (root / "share" / "glvnd" / "egl_vendor.d").is_dir():
-        values["__EGL_VENDOR_LIBRARY_DIRS"] = str(root / "share" / "glvnd" / "egl_vendor.d")
-    if (root / "lib" / "dri").is_dir():
-        values["LIBGL_DRIVERS_PATH"] = str(root / "lib" / "dri")
+    found: list[tuple[Path, str, str]] = []
+    seen: set[tuple[str, str, str]] = set()
+    for lib_dir in (root / "lib", root / "lib64", root):
+        if (lib_dir / EGL_LIBRARY).exists():
+            key = (str(lib_dir), "egl", EGL_LIBRARY)
+            if key not in seen:
+                seen.add(key)
+                found.append((lib_dir, "egl", EGL_LIBRARY))
+        for library in OSMESA_LIBRARIES:
+            if (lib_dir / library).exists():
+                key = (str(lib_dir), "osmesa", library)
+                if key not in seen:
+                    seen.add(key)
+                    found.append((lib_dir, "osmesa", library))
+                break
+    return found
+
+
+def renderer_environment(
+    renderer_dir: str,
+    *,
+    backend: str | None = None,
+    lib_dir: Path | None = None,
+) -> dict[str, str]:
+    """What puts an offscreen renderer in front of the node's own (or selects VTK's OSMesa window)."""
+    chosen_backend = backend
+    chosen_lib_dir = lib_dir
+    if renderer_dir and (chosen_backend is None or chosen_lib_dir is None):
+        candidates = renderer_candidates(renderer_dir)
+        if candidates:
+            cand_lib_dir, cand_backend, _ = candidates[0]
+            if chosen_lib_dir is None:
+                chosen_lib_dir = cand_lib_dir
+            if chosen_backend is None:
+                chosen_backend = cand_backend
+        elif chosen_lib_dir is None:
+            chosen_lib_dir = Path(renderer_dir) / "lib"
+    values: dict[str, str] = {}
+    if renderer_dir and chosen_lib_dir is not None:
+        root = Path(renderer_dir)
+        values["LD_LIBRARY_PATH"] = str(chosen_lib_dir)
+        if chosen_backend != "osmesa":
+            if (root / "share" / "glvnd" / "egl_vendor.d").is_dir():
+                values["__EGL_VENDOR_LIBRARY_DIRS"] = str(root / "share" / "glvnd" / "egl_vendor.d")
+            if (chosen_lib_dir / "dri").is_dir():
+                values["LIBGL_DRIVERS_PATH"] = str(chosen_lib_dir / "dri")
+    if chosen_backend == "osmesa":
+        values["VTK_DEFAULT_OPENGL_WINDOW"] = OSMESA_WINDOW
     return values
+
+
+def site_renderer_prefixes(environ: dict[str, str] | None = None) -> list[str]:
+    """Installed Mesa / libglvnd / OSMesa prefixes recorded in JARVIS's site ``installed.jsonl``."""
+    values = os.environ if environ is None else environ
+    catalogs: list[Path] = []
+    explicit = str(values.get("JARVIS_SITE_INSTALLED") or "").strip()
+    if explicit:
+        catalogs.append(Path(explicit))
+    seeds = [
+        values.get("JARVIS_ROOT") or "",
+        values.get("JARVIS_CONFIG") or "",
+        sys.executable,
+        str(Path.home() / ".clio-relay"),
+    ]
+    for seed in seeds:
+        if not seed:
+            continue
+        current = Path(seed)
+        for ancestor in (current, *current.parents):
+            catalogs.append(ancestor / "site" / "installed.jsonl")
+            catalogs.append(ancestor / "jarvis-cd" / "site" / "installed.jsonl")
+    seen_catalogs: set[Path] = set()
+    ranked: list[tuple[int, str, str]] = []
+    priority = {"mesa": 0, "libglvnd": 1, "osmesa": 2}
+    for catalog in catalogs:
+        try:
+            resolved = catalog.resolve()
+        except OSError:
+            continue
+        if resolved in seen_catalogs or not resolved.is_file():
+            continue
+        seen_catalogs.add(resolved)
+        try:
+            lines = resolved.read_text(encoding="utf-8").splitlines()
+        except OSError:
+            continue
+        for line in lines:
+            try:
+                entry = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "")
+            prefix = str(entry.get("prefix") or "").strip()
+            if name not in priority or not prefix or not renderer_candidates(prefix):
+                continue
+            ranked.append((priority[name], str(entry.get("version") or ""), prefix))
+    ranked.sort(key=lambda item: (item[0], item[1]), reverse=False)
+    # Within the same package priority, prefer newer version strings first.
+    by_priority: list[str] = []
+    seen_prefixes: set[str] = set()
+    for prio in (0, 1, 2):
+        group = sorted((ver, pref) for p, ver, pref in ranked if p == prio)
+        for _ver, pref in reversed(group):
+            if pref not in seen_prefixes:
+                seen_prefixes.add(pref)
+                by_priority.append(pref)
+    return by_priority
 
 
 def writable_directory(path: str) -> bool:
@@ -197,7 +305,12 @@ def make_runtime_dir(state_dir: Path, environ: dict[str, str]) -> str | None:
 
 
 def engine_environment(
-    environ: dict[str, str] | None = None, renderer_dir: str = "", runtime_dir: str | None = None
+    environ: dict[str, str] | None = None,
+    renderer_dir: str = "",
+    runtime_dir: str | None = None,
+    *,
+    backend: str | None = None,
+    lib_dir: Path | None = None,
 ) -> dict[str, str]:
     """The supervisor's environment without a display: the engine renders offscreen.
 
@@ -206,7 +319,9 @@ def engine_environment(
     """
     values = dict(os.environ if environ is None else environ)
     values.pop("DISPLAY", None)
-    for name, value in renderer_environment(renderer_dir).items():
+    if backend != "osmesa":
+        values.pop("VTK_DEFAULT_OPENGL_WINDOW", None)
+    for name, value in renderer_environment(renderer_dir, backend=backend, lib_dir=lib_dir).items():
         if name == "LD_LIBRARY_PATH" and values.get(name):
             value = value + os.pathsep + values[name]
         values[name] = value
@@ -215,19 +330,109 @@ def engine_environment(
     return values
 
 
-def renderer_missing(python: str, environment: dict[str, str]) -> str | None:
-    """Why the engine's Python cannot load the renderer library, or None when it can (or is not on Linux)."""
+_RENDERER_PROBE = """\
+import ctypes, importlib.util, sys
+ctypes.CDLL(sys.argv[1])
+if importlib.util.find_spec("vtkmodules.vtkRenderingCore") is not None:
+    from vtkmodules.vtkRenderingCore import vtkRenderWindow
+    import vtkmodules.vtkRenderingOpenGL2  # noqa: F401
+    rw = vtkRenderWindow()
+    rw.SetOffScreenRendering(1)
+    rw.SetSize(64, 64)
+    rw.Render()
+    caps = rw.ReportCapabilities() or ""
+    if "OpenGL vendor string:" not in caps:
+        raise RuntimeError(caps.strip() or f"{rw.GetClassName()} initialized no OpenGL context")
+    rw.Finalize()
+"""
+
+
+def renderer_missing(
+    python: str,
+    environment: dict[str, str],
+    library: str = RENDERER_LIBRARY,
+) -> str | None:
+    """Why the engine's Python cannot initialize ``library`` offscreen, or None when it can."""
     if not sys.platform.startswith("linux"):
         return None
-    probe = f"import ctypes; ctypes.CDLL({RENDERER_LIBRARY!r})"
     try:
-        result = subprocess.run([python, "-c", probe], env=environment, capture_output=True, text=True, timeout=120)
+        result = subprocess.run(
+            [python, "-c", _RENDERER_PROBE, library],
+            env=environment,
+            capture_output=True,
+            text=True,
+            timeout=120,
+        )
     except (OSError, subprocess.SubprocessError) as error:
         return f"{type(error).__name__}: {error}"
     if result.returncode == 0:
         return None
     lines = (result.stderr or result.stdout).strip().splitlines()
     return lines[-1] if lines else f"exit {result.returncode}"
+
+
+def resolve_renderer(
+    python: str,
+    environ: dict[str, str] | None = None,
+    renderer_dir: str = "",
+    runtime_dir: str | None = None,
+) -> tuple[dict[str, str], str | None, str | None, str | None]:
+    """Choose a working offscreen renderer (EGL or OSMesa) from ``renderer_dir``, the node, or JARVIS's site catalog."""
+    base_values = dict(os.environ if environ is None else environ)
+    if not sys.platform.startswith("linux"):
+        env = engine_environment(base_values, renderer_dir=renderer_dir, runtime_dir=runtime_dir)
+        return env, (renderer_dir or None), None, None
+
+    if renderer_dir:
+        candidates = renderer_candidates(renderer_dir) or [
+            (Path(renderer_dir) / "lib", "egl", EGL_LIBRARY)
+        ]
+        errors: list[str] = []
+        for lib_dir, backend, library in candidates:
+            env = engine_environment(
+                base_values,
+                renderer_dir=renderer_dir,
+                runtime_dir=runtime_dir,
+                backend=backend,
+                lib_dir=lib_dir,
+            )
+            missing = renderer_missing(python, env, library)
+            if missing is None:
+                return env, renderer_dir, backend, None
+            errors.append(f"{library}: {missing}")
+        fallback_env = engine_environment(base_values, renderer_dir=renderer_dir, runtime_dir=runtime_dir)
+        return fallback_env, renderer_dir, None, "; ".join(errors)
+
+    egl_env = engine_environment(base_values, runtime_dir=runtime_dir, backend="egl")
+    egl_missing = renderer_missing(python, egl_env, EGL_LIBRARY)
+    if egl_missing is None:
+        return egl_env, None, "egl", None
+
+    osmesa_errors: list[str] = []
+    for library in OSMESA_LIBRARIES:
+        osmesa_env = engine_environment(base_values, runtime_dir=runtime_dir, backend="osmesa")
+        missing = renderer_missing(python, osmesa_env, library)
+        if missing is None:
+            return osmesa_env, None, "osmesa", None
+        osmesa_errors.append(f"{library}: {missing}")
+
+    site_errors: list[str] = []
+    for prefix in site_renderer_prefixes(base_values):
+        for lib_dir, backend, library in renderer_candidates(prefix):
+            env = engine_environment(
+                base_values,
+                renderer_dir=prefix,
+                runtime_dir=runtime_dir,
+                backend=backend,
+                lib_dir=lib_dir,
+            )
+            missing = renderer_missing(python, env, library)
+            if missing is None:
+                return env, prefix, backend, None
+            site_errors.append(f"{prefix} ({library}): {missing}")
+
+    detail = "; ".join([f"{EGL_LIBRARY}: {egl_missing}", *osmesa_errors, *site_errors])
+    return egl_env, None, None, detail
 
 
 class RuntimeReport:
@@ -345,27 +550,35 @@ class Supervisor:
 
         runtime_dir = make_runtime_dir(state, dict(os.environ))
         environment = engine_environment(renderer_dir=args.renderer_dir, runtime_dir=runtime_dir)
+        chosen_renderer_dir: str | None = args.renderer_dir or None
+        chosen_backend: str | None = None
         try:
             runtime = RuntimeReport(state, port, token)  # first: a binding jarvis-cd refuses starts nothing
-            missing = renderer_missing(args.python, environment)
+            environment, chosen_renderer_dir, chosen_backend, missing = resolve_renderer(
+                args.python,
+                renderer_dir=args.renderer_dir,
+                runtime_dir=runtime_dir,
+            )
             if missing is not None:
                 self.cause = {
                     "code": "no_renderer",
                     "message": (
-                        f"the engine's Python cannot load {RENDERER_LIBRARY}, which it draws with when there is "
-                        "no display"
+                        f"the engine's Python cannot initialize an offscreen renderer ({EGL_LIBRARY} or "
+                        f"{OSMESA_LIBRARIES[0]}) when there is no display"
                     ),
                     "detail": missing,
                     "renderer_dir": args.renderer_dir or None,
                     "remedy": (
-                        "install the system's EGL library with a Mesa driver (Debian or Ubuntu: libegl1 "
-                        "libgl1-mesa-dri), or set renderer_dir to a directory that holds one, such as a conda "
-                        "environment made with: micromamba create -p DIR -c conda-forge mesalib libegl libglvnd libgl"
+                        "install Mesa with EGL or OSMesa on the site (Spack: spack install mesa+osmesa, or Debian/Ubuntu: "
+                        "libegl1 libgl1-mesa-dri / libosmesa6), or set renderer_dir to a prefix whose lib/ holds "
+                        "libEGL.so.1 or libOSMesa.so.8"
                     ),
                 }
                 raise RuntimeError(f"no_renderer: {self.cause['message']} ({missing}); {self.cause['remedy']}")
-            if args.renderer_dir:
-                self.note(f"renderer from {args.renderer_dir}")
+            if chosen_renderer_dir:
+                self.note(f"renderer {chosen_backend or 'offscreen'} from {chosen_renderer_dir}")
+            elif chosen_backend:
+                self.note(f"renderer {chosen_backend} from system")
             if runtime_dir:
                 self.note(f"runtime directory {runtime_dir} (the environment named none that can be written)")
             engine = subprocess.Popen(
@@ -400,7 +613,8 @@ class Supervisor:
                     "supervisor_pid": os.getpid(),
                     "engine_pid": engine.pid,
                     "python": args.python,
-                    "renderer_dir": args.renderer_dir or None,
+                    "renderer_dir": chosen_renderer_dir,
+                    "renderer_backend": chosen_backend,
                     "service_instance_id": getattr(runtime, "instance_id", None),
                     "started_at": started,
                     "ready_at": ready_at,
@@ -441,7 +655,8 @@ class Supervisor:
             "scene_file": saved,
             "scene_saved": bool(saved) and Path(saved).is_file(),
             "python": args.python,
-            "renderer_dir": args.renderer_dir or None,
+            "renderer_dir": chosen_renderer_dir,
+            "renderer_backend": chosen_backend,
             "cause": self.cause,
             "evidence": list(self.recent) if failed else [],
             "log": str(state / LOG_FILE),
@@ -495,7 +710,10 @@ def parse(argv: list[str]) -> argparse.Namespace:
     parser.add_argument("--port", type=int, default=0, help="TCP port on 127.0.0.1; 0 picks a free one")
     parser.add_argument(
         "--renderer-dir", default="",
-        help=f"a directory whose lib/ holds {RENDERER_LIBRARY} and a Mesa driver, for a node with no system EGL",
+        help=(
+            f"a prefix whose lib/ or lib64/ holds {EGL_LIBRARY} or {OSMESA_LIBRARIES[0]}, "
+            "for a node with no system offscreen renderer"
+        ),
     )
     parser.add_argument("--autosave-seconds", type=_positive, default=30.0)
     parser.add_argument("--max-lifetime", type=_positive, default=None, help="seconds before it stops itself")

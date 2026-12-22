@@ -58,14 +58,49 @@ def is_node_leader(environ=os.environ) -> bool:
     return rank is None or rank == 0
 
 
+def _output_present(output: str) -> bool:
+    """Check whether ``output`` exists by listing its parent directory.
+
+    Looking up ``output`` directly before another node creates it plants a
+    negative dentry on NFS clients with long ``acdirmin`` (e.g. 120 s),
+    which makes the solver's own ``open(output/data.N)`` on this node fail
+    with ``ENOENT`` right after an MPI directory-creation barrier. Listing
+    the parent directory never creates a negative dentry for ``output`` and
+    surfaces it as soon as the creating node makes it.
+    """
+    path = os.path.abspath(output)
+    parent = os.path.dirname(path)
+    name = os.path.basename(path)
+    if not name or parent == path:
+        return True
+    try:
+        return name in os.listdir(parent)
+    except OSError:
+        return False
+
+
+def _refresh_parent(output: str) -> None:
+    """List ``output``'s parent directory so a reused path drops stale dentries."""
+    path = os.path.abspath(output)
+    parent = os.path.dirname(path)
+    if parent and parent != path:
+        try:
+            os.listdir(parent)
+        except OSError:
+            pass
+
+
 def flush_once(output: str, first: list[str], last: list[str]) -> int:
     """Sync this node's dirty pages of the output's files; returns how many files were synced."""
+    if not _output_present(output):
+        return 0
     try:
         names = sorted(os.listdir(output))
     except OSError:
         return 0
+    present = set(names)
     ordered = [name for name in names if any(fnmatch.fnmatch(name, pattern) for pattern in first)]
-    ordered += [name for name in last if name not in ordered]
+    ordered += [name for name in last if name in present and name not in ordered]
     synced = 0
     for name in ordered:
         try:
@@ -140,6 +175,7 @@ def bp5_command(output, program: list[str], every: float = 1.0) -> str:
 def main(argv: list[str] | None = None) -> None:
     args = parse(sys.argv[1:] if argv is None else argv)
     if is_node_leader():
+        _refresh_parent(args.output)
         parent = os.getpid()
         if os.fork() == 0:
             try:

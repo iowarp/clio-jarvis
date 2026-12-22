@@ -27,4 +27,4 @@ class GrayScott(CMakePackage):
 
     def cmake_args(self):
         # The example installs to CMAKE_INSTALL_BINDIR without including GNUInstallDirs.
-        return [self.define("CMAKE_INSTALL_BINDIR", "bin")]
+        return [self.define("CMAKE_INSTALL_BINDIR", "bin"), self.define("ENABLE_TIMERS", True)]

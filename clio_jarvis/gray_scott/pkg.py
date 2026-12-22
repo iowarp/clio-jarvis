@@ -133,6 +133,7 @@ class GrayScott(Application):
     def start(self) -> None:
         from clio_jarvis._contract import flushwrap
         from clio_jarvis._contract.files import revealing
+        from clio_jarvis._contract.publisher import PollingPublisher
 
         run_dir = self.run_dir()
         # The progress and artifact providers read the run directory from the config.
@@ -145,21 +146,30 @@ class GrayScott(Application):
         # ADIOS2 does not sync: without a flusher where the ranks write, a viewer
         # on another node sees gs.bp jump by the page cache's writeback interval.
         command = flushwrap.bp5_command(output, ["adios2_simulations_gray-scott", "settings.json"], FLUSH_SECONDS)
-        with revealing(output):
-            result = Exec(
-                command,
-                MpiExecInfo(
-                    nprocs=int(self._settings["nprocs"]),
-                    ppn=self.ppn(),
-                    hostfile=self.hostfile,
-                    env=self.mod_env,
-                    cwd=str(run_dir),
-                    line_callback=self.runtime_line_callback(),
-                ),
-            ).run()
-        failures = {host: code for host, code in dict(result.exit_code).items() if code != 0}
-        if failures:
-            raise RuntimeError(f"gray_scott failed: {failures}")
+        publisher = PollingPublisher(self.runtime_line_callback())
+        try:
+            with revealing(output):
+                result = Exec(
+                    command,
+                    MpiExecInfo(
+                        nprocs=int(self._settings["nprocs"]),
+                        ppn=self.ppn(),
+                        hostfile=self.hostfile,
+                        env=self.mod_env,
+                        cwd=str(run_dir),
+                        line_callback=publisher,
+                    ),
+                ).run()
+            failures = {host: code for host, code in dict(result.exit_code).items() if code != 0}
+            if failures:
+                raise RuntimeError(f"gray_scott failed: {failures}")
+            if not output.is_dir():
+                raise RuntimeError(f"gray_scott exited 0 without writing {output}")
+            line = f"clio-gray-scott result {json.dumps({'status': 'ok', 'output': str(output)})}"
+            publisher.emit(line)
+            print(line, flush=True)
+        finally:
+            publisher.release()
 
     def stop(self) -> None:
         """Gray-Scott runs to completion."""
