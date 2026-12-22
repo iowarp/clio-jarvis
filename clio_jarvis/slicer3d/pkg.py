@@ -18,8 +18,9 @@ scene, and ``slicer3d-stop.json`` names the file.
 The engine's software is the contract's install part: ``jarvis ppl install``
 builds a venv with pip and puts it first on the pipeline's ``PATH``
 (``VIRTUAL_ENV``); ``start`` runs the engine with that venv's Python. The install
-adds no system libraries: a node with no ``libEGL.so.1`` gets one through
-``renderer_dir``, a directory the site keeps (see the supervisor).
+adds no system libraries: a node with no system ``libEGL.so.1`` or
+``libOSMesa.so.8`` uses ``renderer_dir`` or an installed Mesa prefix from
+JARVIS's site catalog (see the supervisor).
 """
 
 from __future__ import annotations
@@ -73,9 +74,9 @@ class Slicer3d(Service):
             {
                 "name": "renderer_dir",
                 "msg": (
-                    "A directory on the site whose lib/ holds libEGL.so.1 and a Mesa driver (a conda environment "
-                    "with mesalib, libegl, libglvnd and libgl), for nodes with no system EGL; empty means the "
-                    "node's own"
+                    "A prefix on the site whose lib/ or lib64/ holds libEGL.so.1 or libOSMesa.so.8, "
+                    "for nodes with no system offscreen renderer; empty means the node's own or an "
+                    "installed Mesa prefix from JARVIS's site catalog"
                 ),
                 "type": str,
                 "default": "",
@@ -182,11 +183,13 @@ class Slicer3d(Service):
             argv += ["--max-lifetime", str(int(config["max_lifetime"]))]
         renderer = str(config.get("renderer_dir") or "").strip()
         if renderer:
-            if not (Path(renderer) / "lib" / "libEGL.so.1").exists():
+            from clio_jarvis.slicer3d.supervisor import renderer_candidates
+
+            if not renderer_candidates(renderer):
                 raise RuntimeError(
-                    f"slicer3d's renderer_dir {renderer!r} holds no lib/libEGL.so.1; make it with "
-                    "'micromamba create -p DIR -c conda-forge mesalib libegl libglvnd libgl', or leave it empty "
-                    "to use the node's own EGL"
+                    f"slicer3d's renderer_dir {renderer!r} holds no libEGL.so.1 or libOSMesa.so.8 under lib/ or lib64/; "
+                    "point it at a Mesa prefix (Spack mesa+osmesa or conda-forge mesalib), or leave it empty to use "
+                    "the node's own or JARVIS's site catalog"
                 )
             argv += ["--renderer-dir", renderer]
         self._clio_service_exec = Exec(
